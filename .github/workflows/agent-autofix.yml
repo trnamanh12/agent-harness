@@ -1,0 +1,50 @@
+name: Agent Harness CI & Autofix
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      goal:
+        description: "Coding goal for headless agent-harness"
+        required: false
+        default: "Fix the failing pytest tests"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen || uv sync
+      - run: uv run ruff format --check src tests
+      - run: uv run ruff check src tests
+      - run: uv run pytest -v
+
+  agent-autofix:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen || uv sync
+      - name: Run headless agent-harness
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          HARNESS_GOAL: ${{ inputs.goal || 'Fix the failing pytest tests' }}
+        run: |
+          uv run harness run "$HARNESS_GOAL" --non-interactive --max-steps 15
+      - name: Print KPI Report
+        if: always()
+        run: uv run harness report --log logs/run.jsonl

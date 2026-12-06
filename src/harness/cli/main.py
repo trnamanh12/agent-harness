@@ -1,0 +1,169 @@
+"""CLI entrypoint for running agent-harness and viewing KPI reports."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from harness.cli.kpi import compute_kpi_report, format_kpi_report
+from harness.core.agent_loop import BoundedAgentLoop
+from harness.core.openai_client import LLMClient, OpenAIChatClient
+from harness.core.schemas import LoopConfig
+from harness.core.skills import SkillLoader
+from harness.core.telemetry import JsonlEventSink
+from harness.hooks.pipeline import HookedToolExecutor
+from harness.hooks.policy import DEFAULT_ALLOWLIST, SecurityPolicy
+from harness.resilience.edit_fallback import TieredEditExecutor
+from harness.resilience.process_runner import ProcessGroupRunner
+from harness.resilience.retry import retry_with_jitter
+from harness.tools.registry import DynamicToolRegistry, HarnessConfig
+
+
+def stdin_approval_callback(tool_name: str, arguments: dict[str, Any], reason: str) -> bool:
+    """Interactive [Y/N] prompt for 'ask'-tier tool invocations."""
+    sys.stdout.write(
+        f"[APPROVAL REQUIRED] {tool_name} ({reason})\nArgs: {arguments}\nAllow? [y/N]: "
+    )
+    sys.stdout.flush()
+    answer = sys.stdin.readline().strip().lower()
+    return answer in {"y", "yes"}
+
+
+def _load_config(config_path: Path) -> HarnessConfig:
+    if config_path.is_file():
+        return HarnessConfig.from_file(config_path)
+    return HarnessConfig.model_validate(
+        {
+            "mcp_servers": {
+                "core": {"command": sys.executable, "args": ["-m", "harness.tools.mcp_server"]}
+            },
+            "command_allowlist": list(DEFAULT_ALLOWLIST),
+        }
+    )
+
+
+async def run_agent_session(
+    *,
+    goal: str,
+    cwd: Path,
+    non_interactive: bool = False,
+    max_steps: int = 15,
+    max_tokens: int = 100_000,
+    config_path: Path = Path("harness.config.json"),
+    log_path: Path = Path("logs/run.jsonl"),
+    model: str = "gpt-4o-mini",
+    base_url: str | None = None,
+    llm_client: LLMClient | None = None,
+) -> dict[str, Any]:
+    """Wire runtime adapters, connect MCP registry, and execute BoundedAgentLoop."""
+    cfg = _load_config(config_path)
+    allowlist = tuple(cfg.command_allowlist) if cfg.command_allowlist else DEFAULT_ALLOWLIST
+    policy = SecurityPolicy(non_interactive=non_interactive, command_allowlist=allowlist)
+
+    active_llm = llm_client
+    if active_llm is None:
+        api_key = os.environ.get("OPENAI_API_KEY", "")
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY environment variable is required.")
+        active_llm = OpenAIChatClient(
+            api_key=api_key,
+            model=model,
+            base_url=base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            request_executor=retry_with_jitter,
+        )
+
+    skills_dir = cwd / "skills" if (cwd / "skills").is_dir() else Path("skills")
+    sink = JsonlEventSink(log_path)
+    try:
+        async with DynamicToolRegistry(cfg, cwd=cwd) as registry:
+            tiered = TieredEditExecutor(registry)
+            hooked = HookedToolExecutor(
+                tiered,
+                policy=policy,
+                approval_callback=None if non_interactive else stdin_approval_callback,
+                runner=ProcessGroupRunner(),
+            )
+            loop = BoundedAgentLoop(
+                llm=active_llm,
+                tools=hooked,
+                sink=sink,
+                config=LoopConfig(max_steps=max_steps, max_tokens=max_tokens),
+                skill_loader=SkillLoader(skills_dir),
+            )
+            return await loop.run(goal, cwd=cwd)
+    finally:
+        sink.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser."""
+    parser = argparse.ArgumentParser(prog="harness", description="Core Agent Harness CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="Execute an agent goal")
+    run_p.add_argument("goal", help="Goal description for the agent")
+    run_p.add_argument("--non-interactive", action="store_true", help="Disable approval prompts")
+    run_p.add_argument("--cwd", type=Path, default=Path.cwd(), help="Target workspace directory")
+    run_p.add_argument("--max-steps", type=int, default=15)
+    run_p.add_argument("--max-tokens", type=int, default=100_000)
+    run_p.add_argument("--config", type=Path, default=Path("harness.config.json"))
+    run_p.add_argument("--log", type=Path, default=Path("logs/run.jsonl"))
+    run_p.add_argument("--model", default="gpt-4o-mini")
+    run_p.add_argument("--base-url", default=None)
+
+    rep_p = sub.add_parser("report", help="Print KPI report from JSONL telemetry log")
+    rep_p.add_argument("--log", type=Path, default=Path("logs/run.jsonl"))
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = None) -> int:
+    """CLI entrypoint returning OS exit code (0 on success, 1 on failure)."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "report":
+        try:
+            report = compute_kpi_report(args.log)
+        except FileNotFoundError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        sys.stdout.write(format_kpi_report(report) + "\n")
+        return 0
+
+    try:
+        outcome = asyncio.run(
+            run_agent_session(
+                goal=args.goal,
+                cwd=args.cwd.resolve(),
+                non_interactive=args.non_interactive,
+                max_steps=args.max_steps,
+                max_tokens=args.max_tokens,
+                config_path=args.config,
+                log_path=args.log,
+                model=args.model,
+                base_url=args.base_url,
+                llm_client=llm_client,
+            )
+        )
+    except Exception as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+
+    if outcome.get("status") == "completed":
+        if outcome.get("final_message"):
+            sys.stdout.write(f"{outcome['final_message']}\n")
+        return 0
+
+    sys.stderr.write(
+        f"Run ended with status={outcome.get('status')}: {outcome.get('error') or ''}\n"
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
