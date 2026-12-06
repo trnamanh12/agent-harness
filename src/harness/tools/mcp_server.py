@@ -12,6 +12,7 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
 from harness.contracts.runtime import CommandRunner
+from harness.resilience.process_runner import ProcessGroupRunner
 from harness.tools.schemas import EditFileArgs, GitOpsArgs, ReadFileArgs, RunShellArgs
 
 
@@ -167,7 +168,7 @@ def create_mcp_server(
 ) -> MCPServer:
     """Build and configure the MCPServer instance."""
     resolved_cwd = (base_cwd or Path(os.environ.get("HARNESS_CWD", Path.cwd()))).resolve()
-    active_runner: CommandRunner = runner or LocalCommandRunner()
+    active_runner: CommandRunner = runner or ProcessGroupRunner()
     server = MCPServer("agent-harness-tools")
 
     @server.tool()

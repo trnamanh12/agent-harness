@@ -1,0 +1,21 @@
+{
+  "mcp_servers": {
+    "core": {
+      "command": "python3",
+      "args": ["-m", "harness.tools.mcp_server"]
+    }
+  },
+  "command_allowlist": [
+    "pytest",
+    "ruff",
+    "python",
+    "python3",
+    "uv",
+    "git status",
+    "git diff",
+    "echo"
+  ],
+  "hooks": {
+    "ruff_on_edit": true
+  }
+}
