@@ -1,0 +1,234 @@
+"""Bounded agent execution loop with concurrent tool dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from harness.contracts.context import ContextProvider
+from harness.contracts.telemetry import EventSink
+from harness.core.context import SimpleContextProvider
+from harness.core.openai_client import LLMClient
+from harness.core.schemas import LLMResponse, LoopConfig, RunOutcome, ToolCall, ToolObservation
+
+
+@runtime_checkable
+class ToolExecutor(Protocol):
+    """Protocol for dispatching tool calls by name."""
+
+    def list_tool_schemas(self) -> list[dict[str, Any]]:
+        """Return OpenAI-format tool definitions."""
+        ...
+
+    async def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        cwd: Path | None = None,
+    ) -> ToolObservation:
+        """Execute a tool call and return an observation."""
+        ...
+
+
+class BoundedAgentLoop:
+    """Executes an LLM-tool loop bounded by max_steps and max_tokens."""
+
+    def __init__(
+        self,
+        *,
+        llm: LLMClient,
+        tools: ToolExecutor,
+        sink: EventSink,
+        context: ContextProvider | None = None,
+        config: LoopConfig | None = None,
+        skill_loader: Any | None = None,
+    ) -> None:
+        self.llm = llm
+        self.tools = tools
+        self.sink = sink
+        self.config = config or LoopConfig()
+        self.context = context or SimpleContextProvider(system_prompt=self.config.system_prompt)
+        self.skill_loader = skill_loader
+
+    async def run(self, goal: str, *, cwd: Path | None = None) -> dict[str, Any]:
+        """Run the bounded loop until completion, budget limit, or error."""
+        if not isinstance(goal, str) or not goal.strip():
+            raise ValueError("goal must be a non-empty string")
+
+        self.sink.emit("run_started", {"goal": goal, "cwd": str(cwd) if cwd else None})
+        if self.skill_loader is not None:
+            skill_text = self.skill_loader.match_and_load(goal)
+            if skill_text:
+                self.context.add_message({"role": "system", "content": skill_text})
+        self.context.add_message({"role": "user", "content": goal})
+
+        steps_used = 0
+        total_tokens = 0
+
+        try:
+            for _ in range(self.config.max_steps):
+                if total_tokens >= self.config.max_tokens:
+                    return self._finish(
+                        RunOutcome(
+                            status="token_budget_exceeded",
+                            steps_used=steps_used,
+                            total_tokens=total_tokens,
+                            error=f"Token budget {self.config.max_tokens} reached.",
+                        )
+                    )
+
+                steps_used += 1
+                tool_schemas = self.tools.list_tool_schemas()
+                t0 = time.monotonic()
+                response: LLMResponse = await self.llm.chat(
+                    self.context.get_messages(),
+                    tools=tool_schemas or None,
+                )
+                turn_ms = (time.monotonic() - t0) * 1000.0
+                turn_tokens = response.total_tokens or (
+                    response.prompt_tokens + response.completion_tokens
+                )
+                total_tokens += turn_tokens
+                if hasattr(self.context, "record_tokens") and turn_tokens > 0:
+                    self.context.record_tokens(turn_tokens)
+
+                self.sink.emit(
+                    "llm_turn",
+                    {
+                        "step": steps_used,
+                        "tokens": turn_tokens,
+                        "total_tokens": total_tokens,
+                        "tool_calls": len(response.tool_calls),
+                        "duration_ms": round(turn_ms, 2),
+                    },
+                )
+
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": response.content,
+                }
+                if response.tool_calls:
+                    assistant_msg["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.raw_arguments
+                                if tc.raw_arguments is not None
+                                else json.dumps(tc.arguments),
+                            },
+                        }
+                        for tc in response.tool_calls
+                    ]
+                self.context.add_message(assistant_msg)
+
+                if not response.tool_calls:
+                    return self._finish(
+                        RunOutcome(
+                            status="completed",
+                            steps_used=steps_used,
+                            total_tokens=total_tokens,
+                            final_message=response.content,
+                        )
+                    )
+
+                observations = await asyncio.gather(
+                    *(self._execute_one(tc, cwd=cwd) for tc in response.tool_calls)
+                )
+                for tc, obs in zip(response.tool_calls, observations, strict=True):
+                    content = (
+                        obs.output
+                        if obs.ok
+                        else json.dumps({"error": obs.error or "Tool failed", "output": obs.output})
+                    )
+                    self.context.add_message(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": content,
+                        }
+                    )
+
+                if total_tokens >= self.config.max_tokens:
+                    return self._finish(
+                        RunOutcome(
+                            status="token_budget_exceeded",
+                            steps_used=steps_used,
+                            total_tokens=total_tokens,
+                            error=f"Token budget {self.config.max_tokens} reached.",
+                        )
+                    )
+
+            return self._finish(
+                RunOutcome(
+                    status="max_steps_exceeded",
+                    steps_used=steps_used,
+                    total_tokens=total_tokens,
+                    error=f"Step budget {self.config.max_steps} reached.",
+                )
+            )
+        except Exception as exc:
+            return self._finish(
+                RunOutcome(
+                    status="error",
+                    steps_used=steps_used,
+                    total_tokens=total_tokens,
+                    error=str(exc),
+                )
+            )
+
+    async def _execute_one(self, tc: ToolCall, *, cwd: Path | None) -> ToolObservation:
+        self.sink.emit("tool_call", {"tool_call_id": tc.id, "name": tc.name})
+        if tc.parse_error:
+            obs = ToolObservation(
+                tool_call_id=tc.id,
+                name=tc.name,
+                ok=False,
+                output="",
+                error=f"Invalid tool arguments: {tc.parse_error}",
+            )
+            self.sink.emit(
+                "tool_result",
+                {"tool_call_id": tc.id, "name": tc.name, "ok": False, "duration_ms": 0.0},
+            )
+            return obs
+
+        t0 = time.monotonic()
+        try:
+            obs = await self.tools.execute(tc.name, tc.arguments, cwd=cwd)
+            if not obs.tool_call_id:
+                obs = obs.model_copy(update={"tool_call_id": tc.id})
+        except Exception as exc:
+            obs = ToolObservation(
+                tool_call_id=tc.id,
+                name=tc.name,
+                ok=False,
+                output="",
+                error=str(exc),
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+            )
+        if obs.duration_ms == 0.0:
+            obs = obs.model_copy(update={"duration_ms": round((time.monotonic() - t0) * 1000.0, 2)})
+
+        self.sink.emit(
+            "tool_result",
+            {
+                "tool_call_id": tc.id,
+                "name": tc.name,
+                "ok": obs.ok,
+                "duration_ms": obs.duration_ms,
+            },
+        )
+        return obs
+
+    def _finish(self, outcome: RunOutcome) -> dict[str, Any]:
+        result = outcome.model_dump()
+        self.sink.emit("run_finished", result)
+        self.sink.flush()
+        return result
