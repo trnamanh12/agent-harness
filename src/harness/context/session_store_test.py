@@ -1,0 +1,67 @@
+"""Unit tests for SQLite WAL SessionStore."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from harness.context.session_store import SessionStore
+
+
+def test_session_store_uses_wal_and_persists_steps_idempotently(tmp_path: Path) -> None:
+    db_path = tmp_path / ".agent" / "sessions.db"
+    store = SessionStore(db_path)
+    try:
+        mode = store._conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        assert str(mode).lower() == "wal"
+
+        sid = store.create_session(goal="Fix bug", cwd=tmp_path, session_id="sess_1")
+        step1_msgs = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1"}]},
+            {"role": "tool", "tool_call_id": "tc1", "name": "read_file", "content": "1: x"},
+        ]
+        store.record_step(
+            session_id=sid,
+            step_num=1,
+            messages=step1_msgs,
+            tool_calls=[{"id": "tc1", "name": "read_file", "arguments": {"path": "a.py"}}],
+            tool_outputs=[{"tool_call_id": "tc1", "name": "read_file", "ok": True}],
+            prompt_tokens=10,
+            completion_tokens=5,
+            total_tokens=15,
+            status="in_progress",
+        )
+        # Re-applying exact same step_num must be idempotent (arrives twice gate)
+        store.record_step(
+            session_id=sid,
+            step_num=1,
+            messages=step1_msgs,
+            tool_calls=[{"id": "tc1", "name": "read_file", "arguments": {"path": "a.py"}}],
+            tool_outputs=[{"tool_call_id": "tc1", "name": "read_file", "ok": True}],
+            prompt_tokens=10,
+            completion_tokens=5,
+            total_tokens=999,
+            status="in_progress",
+        )
+
+        snap = store.load_session(sid)
+        assert snap.session_id == "sess_1"
+        assert snap.goal == "Fix bug"
+        assert snap.steps_used == 1
+        assert snap.total_tokens == 15
+        assert snap.completed_tool_call_ids == ("tc1",)
+        assert len(snap.messages) == 2
+    finally:
+        store.close()
+
+
+def test_session_store_raises_on_missing_session_or_bad_input(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions.db")
+    try:
+        with pytest.raises(KeyError, match="Session not found"):
+            store.load_session("missing")
+        with pytest.raises(ValueError, match="goal"):
+            store.create_session(goal="   ", cwd=tmp_path)
+    finally:
+        store.close()
