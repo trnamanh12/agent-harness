@@ -1,0 +1,59 @@
+{
+  "mode": "p1",
+  "live": false,
+  "repo_file_count": 210,
+  "total_tasks": 5,
+  "passed_tasks": 5,
+  "pass_rate": 1.0,
+  "total_tokens": 213600,
+  "steps": 30,
+  "avg_steps": 6.0,
+  "latency_sec": 7.0449,
+  "tasks": [
+    {
+      "task_id": "pagination_off_by_one",
+      "test_file": "tests/test_pagination.py",
+      "passed": true,
+      "status": "completed",
+      "steps": 6,
+      "total_tokens": 47240,
+      "latency_sec": 1.4137
+    },
+    {
+      "task_id": "config_override_precedence",
+      "test_file": "tests/test_config.py",
+      "passed": true,
+      "status": "completed",
+      "steps": 6,
+      "total_tokens": 48072,
+      "latency_sec": 1.41
+    },
+    {
+      "task_id": "cache_invalidation_key",
+      "test_file": "tests/test_cache.py",
+      "passed": true,
+      "status": "completed",
+      "steps": 6,
+      "total_tokens": 21913,
+      "latency_sec": 1.4109
+    },
+    {
+      "task_id": "validation_contract_drift",
+      "test_file": "tests/test_validation.py",
+      "passed": true,
+      "status": "completed",
+      "steps": 6,
+      "total_tokens": 48435,
+      "latency_sec": 1.4108
+    },
+    {
+      "task_id": "retry_backoff_cap",
+      "test_file": "tests/test_retry_backoff.py",
+      "passed": true,
+      "status": "completed",
+      "steps": 6,
+      "total_tokens": 47940,
+      "latency_sec": 1.3995
+    }
+  ]
+}

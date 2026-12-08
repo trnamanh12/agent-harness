@@ -121,3 +121,24 @@ This document records the step-by-step evolutionary build of `agent-harness` at 
      - `uv run ruff format src tests`
      - `uv run ruff check src tests` (`All checks passed!`)
      - `timeout 30 uv run pytest -v` (**36 passed in 6.23s**)
+
+---
+
+# Project 2: Repo Context & Memory Engine — Implementation Notes
+
+## Stage 1: Plug-In Seam & Golden Baseline
+**Commits:** `1eb6ada` (Plug-in seam), Stage 1 benchmark & baseline commit
+
+### Actions Taken
+1. **ContextProvider Lifecycle Seam (`1eb6ada`):**
+   - [context.py](src/harness/contracts/context.py): Extended `ContextProvider` protocol (`<= 30` lines, stdlib-only) with `async def before_llm_call(state)` and `async def after_step(step_record)`.
+   - [context.py](src/harness/core/context.py): Added no-op `before_llm_call` / `after_step` implementations on `SimpleContextProvider` to preserve 100% Project 1 compatibility.
+   - [agent_loop.py](src/harness/core/agent_loop.py): Wired `before_llm_call` before `llm.chat()` and `after_step` (via shared `_build_step_record` helper) on both completion and tool-execution steps.
+2. **210-File Benchmark Harness & Baseline:**
+   - [fixture_repo.py](benchmarks/fixture_repo.py): Deterministic 210-file Python project generator featuring 4 modules over 1,000 lines and 5 real multi-file bugs (`pagination_off_by_one`, `config_override_precedence`, `cache_invalidation_key`, `validation_contract_drift`, `retry_backoff_cap`).
+   - [tasks.py](benchmarks/tasks.py) & [run_benchmark.py](benchmarks/run_benchmark.py): Runs each bug-fix task in an isolated temp workspace through real `BoundedAgentLoop`, `McpStdioClient`, `HookedToolExecutor`, and pre/post `pytest` checks.
+   - [p1_baseline.json](benchmarks/p1_baseline.json): Recorded Project 1 baseline (`pass_rate=1.0` [5/5], `total_tokens=213600`, `steps=30`, `latency_sec=7.04s`).
+3. **Verification:**
+   - Added [test_benchmark_baseline.py](tests/e2e/test_benchmark_baseline.py) and enabled `pythonpath = ["."]` in [pyproject.toml](pyproject.toml).
+   - `uv run ruff format --check src tests benchmarks && uv run ruff check src tests benchmarks` passed (`53 files already formatted`, `All checks passed!`).
+   - `uv run pytest -v` passed (**46 passed in 18.71s**).
