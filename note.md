@@ -142,3 +142,22 @@ This document records the step-by-step evolutionary build of `agent-harness` at 
    - Added [test_benchmark_baseline.py](tests/e2e/test_benchmark_baseline.py) and enabled `pythonpath = ["."]` in [pyproject.toml](pyproject.toml).
    - `uv run ruff format --check src tests benchmarks && uv run ruff check src tests benchmarks` passed (`53 files already formatted`, `All checks passed!`).
    - `uv run pytest -v` passed (**46 passed in 18.71s**).
+
+---
+
+## Stage 2: Crash-Safe Sessions & Persistent Repo Memory
+**Commits:** SQLite WAL `SessionStore`, `RepoMemoryLoader`, `SessionContextProvider` + `--resume` CLI
+
+### Actions Taken
+1. **SQLite WAL Session Store:**
+   - [session_store.py](src/harness/context/session_store.py) & [session_store_test.py](src/harness/context/session_store_test.py): Implemented `SessionStore` with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `BEGIN IMMEDIATE` atomic transactions, and `INSERT OR IGNORE` idempotent step recording (`UNIQUE(session_id, step_num)`).
+2. **Persistent Repo Memory & Stale Pruning:**
+   - [repo_memory.py](src/harness/context/repo_memory.py) & [repo_memory_test.py](src/harness/context/repo_memory_test.py): Implemented `RepoMemoryLoader` loading `.agent/memory.md`, verifying referenced file paths and CLI commands against the live repo, pruning stale entries, and enforcing a hard `1,500`-token cap.
+3. **SessionContextProvider & CLI `--resume`:**
+   - [session_context.py](src/harness/context/session_context.py) & [session_context_test.py](src/harness/context/session_context_test.py): Implemented `SessionContextProvider` keeping static system prompt + `.agent/memory.md` at the top prefix, persisting each step in `after_step()`, and hydrating state on `resume()`.
+   - [agent_loop.py](src/harness/core/agent_loop.py) & [main.py](src/harness/cli/main.py): Added `--resume <session_id>`, `--session-id`, and `--session-db` CLI flags; loop skips duplicate goal/skill injection and continues from restored step/token counts.
+   - [test_architecture.py](tests/architecture/test_architecture.py): Added `context` layer boundary and colocation test enforcement.
+4. **Verification:**
+   - Added [test_resume_crash.py](tests/e2e/test_resume_crash.py) proving `SIGKILL` at step 4 followed by `--resume` completes with zero duplicate tool executions.
+   - `uv run ruff format --check src tests benchmarks && uv run ruff check src tests benchmarks` passed (`61 files already formatted`, `All checks passed!`).
+   - `uv run pytest -v` passed (**54 passed in 20.90s**).

@@ -59,18 +59,33 @@ class BoundedAgentLoop:
         if not isinstance(goal, str) or not goal.strip():
             raise ValueError("goal must be a non-empty string")
 
-        self.sink.emit("run_started", {"goal": goal, "cwd": str(cwd) if cwd else None})
-        if self.skill_loader is not None:
-            skill_text = self.skill_loader.match_and_load(goal)
-            if skill_text:
-                self.context.add_message({"role": "system", "content": skill_text})
-        self.context.add_message({"role": "user", "content": goal})
+        resumed_steps = 0
+        resumed_tokens = 0
+        is_resumed = False
+        if hasattr(self.context, "resumed_state"):
+            rstate = self.context.resumed_state()
+            if isinstance(rstate, dict):
+                is_resumed = True
+                resumed_steps = int(rstate.get("steps_used") or 0)
+                resumed_tokens = int(rstate.get("total_tokens") or 0)
 
-        steps_used = 0
-        total_tokens = 0
+        self.sink.emit(
+            "run_started",
+            {"goal": goal, "cwd": str(cwd) if cwd else None, "resumed": is_resumed},
+        )
+        if not is_resumed:
+            if self.skill_loader is not None:
+                skill_text = self.skill_loader.match_and_load(goal)
+                if skill_text:
+                    self.context.add_message({"role": "system", "content": skill_text})
+            self.context.add_message({"role": "user", "content": goal})
+
+        steps_used = resumed_steps
+        total_tokens = resumed_tokens
+        remaining_steps = max(0, self.config.max_steps - steps_used)
 
         try:
-            for _ in range(self.config.max_steps):
+            for _ in range(remaining_steps):
                 if total_tokens >= self.config.max_tokens:
                     return self._finish(
                         RunOutcome(

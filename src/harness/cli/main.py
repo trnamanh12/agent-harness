@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from harness.cli.kpi import compute_kpi_report, format_kpi_report
+from harness.context.session_context import SessionContextProvider
+from harness.context.session_store import SessionStore
 from harness.core.agent_loop import BoundedAgentLoop
 from harness.core.openai_client import LLMClient, OpenAIChatClient
 from harness.core.schemas import LoopConfig
@@ -49,7 +51,7 @@ def _load_config(config_path: Path) -> HarnessConfig:
 
 async def run_agent_session(
     *,
-    goal: str,
+    goal: str | None = None,
     cwd: Path,
     non_interactive: bool = False,
     max_steps: int = 15,
@@ -59,6 +61,9 @@ async def run_agent_session(
     model: str = "gpt-4o-mini",
     base_url: str | None = None,
     llm_client: LLMClient | None = None,
+    resume_session_id: str | None = None,
+    session_id: str | None = None,
+    session_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Wire runtime adapters, connect MCP registry, and execute BoundedAgentLoop."""
     cfg = _load_config(config_path)
@@ -77,27 +82,59 @@ async def run_agent_session(
             request_executor=retry_with_jitter,
         )
 
-    skills_dir = cwd / "skills" if (cwd / "skills").is_dir() else Path("skills")
-    sink = JsonlEventSink(log_path)
+    loop_config = LoopConfig(max_steps=max_steps, max_tokens=max_tokens)
+    db_path = session_db_path or (cwd / ".agent" / "sessions.db")
+    store = SessionStore(db_path)
     try:
-        async with DynamicToolRegistry(cfg, cwd=cwd) as registry:
-            tiered = TieredEditExecutor(registry)
-            hooked = HookedToolExecutor(
-                tiered,
-                policy=policy,
-                approval_callback=None if non_interactive else stdin_approval_callback,
-                runner=ProcessGroupRunner(),
+        if resume_session_id:
+            context_provider, snap = SessionContextProvider.resume(
+                store=store,
+                session_id=resume_session_id,
+                system_prompt=loop_config.system_prompt,
             )
-            loop = BoundedAgentLoop(
-                llm=active_llm,
-                tools=hooked,
-                sink=sink,
-                config=LoopConfig(max_steps=max_steps, max_tokens=max_tokens),
-                skill_loader=SkillLoader(skills_dir),
+            effective_goal = goal or snap.goal
+            effective_cwd = Path(snap.cwd)
+        else:
+            if not goal or not goal.strip():
+                raise ValueError("goal is required unless --resume is provided")
+            effective_goal = goal
+            effective_cwd = cwd
+            context_provider = SessionContextProvider.start(
+                store=store,
+                goal=effective_goal,
+                cwd=effective_cwd,
+                system_prompt=loop_config.system_prompt,
+                session_id=session_id,
             )
-            return await loop.run(goal, cwd=cwd)
+
+        skills_dir = (
+            effective_cwd / "skills" if (effective_cwd / "skills").is_dir() else Path("skills")
+        )
+        sink = JsonlEventSink(log_path)
+        try:
+            async with DynamicToolRegistry(cfg, cwd=effective_cwd) as registry:
+                tiered = TieredEditExecutor(registry)
+                hooked = HookedToolExecutor(
+                    tiered,
+                    policy=policy,
+                    approval_callback=None if non_interactive else stdin_approval_callback,
+                    runner=ProcessGroupRunner(),
+                )
+                loop = BoundedAgentLoop(
+                    llm=active_llm,
+                    tools=hooked,
+                    sink=sink,
+                    context=context_provider,
+                    config=loop_config,
+                    skill_loader=SkillLoader(skills_dir),
+                )
+                outcome = await loop.run(effective_goal, cwd=effective_cwd)
+                store.mark_status(context_provider.session_id, str(outcome.get("status", "error")))
+                return outcome
+        finally:
+            sink.close()
     finally:
-        sink.close()
+        store.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,7 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Execute an agent goal")
-    run_p.add_argument("goal", help="Goal description for the agent")
+    run_p.add_argument("goal", nargs="?", default=None, help="Goal description for the agent")
     run_p.add_argument("--non-interactive", action="store_true", help="Disable approval prompts")
     run_p.add_argument("--cwd", type=Path, default=Path.cwd(), help="Target workspace directory")
     run_p.add_argument("--max-steps", type=int, default=15)
@@ -115,6 +152,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--log", type=Path, default=Path("logs/run.jsonl"))
     run_p.add_argument("--model", default="gpt-4o-mini")
     run_p.add_argument("--base-url", default=None)
+    run_p.add_argument("--resume", dest="resume_session_id", default=None, help="Resume session ID")
+    run_p.add_argument("--session-id", default=None, help="Explicit session ID for persistence")
+    run_p.add_argument("--session-db", type=Path, default=None, help="SQLite session DB path")
 
     rep_p = sub.add_parser("report", help="Print KPI report from JSONL telemetry log")
     rep_p.add_argument("--log", type=Path, default=Path("logs/run.jsonl"))
@@ -148,6 +188,9 @@ def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = No
                 model=args.model,
                 base_url=args.base_url,
                 llm_client=llm_client,
+                resume_session_id=args.resume_session_id,
+                session_id=args.session_id,
+                session_db_path=args.session_db,
             )
         )
     except Exception as exc:

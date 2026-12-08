@@ -125,6 +125,9 @@ def test_layer_dependency_boundaries() -> None:
         elif layer == "hooks":
             forbidden = harness_deps & {"cli"}
             assert not forbidden, f"{rel} must not depend on cli: {sorted(forbidden)}"
+        elif layer == "context":
+            forbidden = harness_deps & {"cli", "tools", "hooks"}
+            assert not forbidden, f"{rel} violates context boundary: {sorted(forbidden)}"
 
         if rel.as_posix() == "hooks/policy.py":
             bad_io = {_top_package(m) for m in imports} & FORBIDDEN_POLICY_IMPORTS
@@ -152,7 +155,7 @@ def test_capability_packages_have_colocated_tests() -> None:
     misplaced = [p for p in SRC_HARNESS.rglob("test_*.py") if "__pycache__" not in p.parts]
     assert misplaced == [], f"Use colocated '*_test.py' naming inside src/harness: {misplaced}"
 
-    for pkg in ("cli", "contracts", "core", "hooks", "resilience", "tools"):
+    for pkg in ("cli", "context", "contracts", "core", "hooks", "resilience", "tools"):
         pkg_dir = SRC_HARNESS / pkg
         tests = list(pkg_dir.glob("*_test.py"))
         assert tests, f"Capability package '{pkg}' is missing colocated *_test.py unit tests"

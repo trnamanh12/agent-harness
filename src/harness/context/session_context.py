@@ -1,0 +1,153 @@
+"""Session-backed ContextProvider combining static repo memory and WAL persistence."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from harness.context.repo_memory import RepoMemoryLoader, RepoMemoryResult
+from harness.context.session_store import SessionSnapshot, SessionStore
+
+
+class SessionContextProvider:
+    """ContextProvider with static top prefix, SQLite WAL step persistence, and resume."""
+
+    def __init__(
+        self,
+        *,
+        store: SessionStore,
+        session_id: str,
+        system_prompt: str,
+        repo_memory: RepoMemoryResult | None = None,
+        resumed_steps: int = 0,
+        resumed_tokens: int = 0,
+        history_messages: list[dict[str, Any]] | None = None,
+        max_messages: int = 200,
+    ) -> None:
+        if max_messages < 1:
+            raise ValueError("max_messages must be >= 1")
+        self.store = store
+        self.session_id = session_id
+        self.system_prompt = system_prompt
+        self.repo_memory = repo_memory or RepoMemoryResult(
+            content="", kept_entries=(), pruned_entries=(), token_count=0
+        )
+        self._resumed_steps = resumed_steps
+        self._resumed_tokens = resumed_tokens
+        self._max_messages = max_messages
+        self._recorded_tokens = resumed_tokens
+
+        self._static_prefix: list[dict[str, Any]] = []
+        if system_prompt:
+            self._static_prefix.append({"role": "system", "content": system_prompt})
+        if self.repo_memory.content:
+            self._static_prefix.append({"role": "system", "content": self.repo_memory.content})
+
+        self._history: list[dict[str, Any]] = [dict(m) for m in (history_messages or [])]
+        self._step_pending_messages: list[dict[str, Any]] = []
+
+    @classmethod
+    def start(
+        cls,
+        *,
+        store: SessionStore,
+        goal: str,
+        cwd: Path,
+        system_prompt: str,
+        session_id: str | None = None,
+        memory_loader: RepoMemoryLoader | None = None,
+    ) -> SessionContextProvider:
+        """Create a new persisted session and load validated .agent/memory.md."""
+        loader = memory_loader or RepoMemoryLoader()
+        repo_memory = loader.load(cwd)
+        sid = store.create_session(goal=goal, cwd=cwd, session_id=session_id)
+        return cls(
+            store=store,
+            session_id=sid,
+            system_prompt=system_prompt,
+            repo_memory=repo_memory,
+        )
+
+    @classmethod
+    def resume(
+        cls,
+        *,
+        store: SessionStore,
+        session_id: str,
+        system_prompt: str,
+        memory_loader: RepoMemoryLoader | None = None,
+    ) -> tuple[SessionContextProvider, SessionSnapshot]:
+        """Restore an existing session from SQLite WAL without repeating completed steps."""
+        snap = store.load_session(session_id)
+        loader = memory_loader or RepoMemoryLoader()
+        repo_memory = loader.load(Path(snap.cwd))
+        history: list[dict[str, Any]] = []
+        if snap.steps_used > 0:
+            history.append({"role": "user", "content": snap.goal})
+            history.extend(snap.messages)
+        provider = cls(
+            store=store,
+            session_id=snap.session_id,
+            system_prompt=system_prompt,
+            repo_memory=repo_memory,
+            resumed_steps=snap.steps_used,
+            resumed_tokens=snap.total_tokens,
+            history_messages=history,
+        )
+        return provider, snap
+
+    def resumed_state(self) -> dict[str, int] | None:
+        """Return restored step/token counters if resuming after >= 1 completed step."""
+        if self._resumed_steps > 0:
+            return {"steps_used": self._resumed_steps, "total_tokens": self._resumed_tokens}
+        return None
+
+    def add_message(self, message: dict[str, Any]) -> None:
+        """Append a dynamic conversation message."""
+        if not isinstance(message, dict) or not message.get("role"):
+            raise ValueError("message must be a dict with a non-empty 'role'")
+        msg = dict(message)
+        self._history.append(msg)
+        self._step_pending_messages.append(msg)
+        if len(self._history) > self._max_messages:
+            self._history = [self._history[0], *self._history[-(self._max_messages - 1) :]]
+
+    def get_messages(self) -> list[dict[str, Any]]:
+        """Return static top prefix followed by dynamic conversation history."""
+        return [dict(m) for m in (*self._static_prefix, *self._history)]
+
+    def record_tokens(self, tokens: int) -> None:
+        """Record actual token usage reported by the LLM."""
+        if tokens < 0:
+            raise ValueError("tokens must be non-negative")
+        self._recorded_tokens += tokens
+
+    def token_count(self) -> int:
+        """Return recorded tokens if available, else character-based estimate."""
+        if self._recorded_tokens > 0:
+            return self._recorded_tokens
+        msgs = self.get_messages()
+        total_chars = sum(len(json.dumps(m, default=str)) for m in msgs)
+        return max(1, total_chars // 4) if msgs else 0
+
+    async def before_llm_call(self, state: dict[str, Any]) -> None:
+        """Reset per-step message buffer before the LLM turn."""
+        self._step_pending_messages.clear()
+
+    async def after_step(self, step_record: dict[str, Any]) -> None:
+        """Persist completed step messages, tool calls, outputs, and tokens to SQLite WAL."""
+        step_messages: list[dict[str, Any]] = [dict(step_record["assistant_message"])]
+        step_messages.extend(dict(m) for m in step_record.get("tool_messages") or [])
+        self.store.record_step(
+            session_id=self.session_id,
+            step_num=int(step_record["step"]),
+            messages=step_messages,
+            tool_calls=list(step_record.get("tool_calls") or []),
+            tool_outputs=list(step_record.get("tool_observations") or []),
+            prompt_tokens=int(step_record.get("prompt_tokens") or 0),
+            completion_tokens=int(step_record.get("completion_tokens") or 0),
+            total_tokens=int(step_record.get("total_tokens") or 0),
+            status=str(step_record.get("status") or "in_progress"),
+        )
+        self._step_pending_messages.clear()
