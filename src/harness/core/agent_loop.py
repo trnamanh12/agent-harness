@@ -83,6 +83,16 @@ class BoundedAgentLoop:
 
                 steps_used += 1
                 tool_schemas = self.tools.list_tool_schemas()
+                await self.context.before_llm_call(
+                    {
+                        "step": steps_used,
+                        "goal": goal,
+                        "cwd": str(cwd) if cwd else None,
+                        "tool_schemas": tool_schemas,
+                        "max_tokens": self.config.max_tokens,
+                        "total_tokens": total_tokens,
+                    }
+                )
                 t0 = time.monotonic()
                 response: LLMResponse = await self.llm.chat(
                     self.context.get_messages(),
@@ -128,6 +138,22 @@ class BoundedAgentLoop:
                 self.context.add_message(assistant_msg)
 
                 if not response.tool_calls:
+                    await self.context.after_step(
+                        _build_step_record(
+                            step=steps_used,
+                            goal=goal,
+                            cwd=cwd,
+                            assistant_message=assistant_msg,
+                            tool_calls=[],
+                            tool_observations=[],
+                            tool_messages=[],
+                            response=response,
+                            turn_tokens=turn_tokens,
+                            total_tokens=total_tokens,
+                            turn_ms=turn_ms,
+                            status="completed",
+                        )
+                    )
                     return self._finish(
                         RunOutcome(
                             status="completed",
@@ -140,20 +166,43 @@ class BoundedAgentLoop:
                 observations = await asyncio.gather(
                     *(self._execute_one(tc, cwd=cwd) for tc in response.tool_calls)
                 )
+                tool_messages: list[dict[str, Any]] = []
                 for tc, obs in zip(response.tool_calls, observations, strict=True):
                     content = (
                         obs.output
                         if obs.ok
                         else json.dumps({"error": obs.error or "Tool failed", "output": obs.output})
                     )
-                    self.context.add_message(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "name": tc.name,
-                            "content": content,
-                        }
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": content,
+                    }
+                    self.context.add_message(tool_msg)
+                    tool_messages.append(tool_msg)
+
+                step_status = (
+                    "token_budget_exceeded"
+                    if total_tokens >= self.config.max_tokens
+                    else "in_progress"
+                )
+                await self.context.after_step(
+                    _build_step_record(
+                        step=steps_used,
+                        goal=goal,
+                        cwd=cwd,
+                        assistant_message=assistant_msg,
+                        tool_calls=[tc.model_dump() for tc in response.tool_calls],
+                        tool_observations=[obs.model_dump() for obs in observations],
+                        tool_messages=tool_messages,
+                        response=response,
+                        turn_tokens=turn_tokens,
+                        total_tokens=total_tokens,
+                        turn_ms=turn_ms,
+                        status=step_status,
                     )
+                )
 
                 if total_tokens >= self.config.max_tokens:
                     return self._finish(
@@ -232,3 +281,36 @@ class BoundedAgentLoop:
         self.sink.emit("run_finished", result)
         self.sink.flush()
         return result
+
+
+def _build_step_record(
+    *,
+    step: int,
+    goal: str,
+    cwd: Path | None,
+    assistant_message: dict[str, Any],
+    tool_calls: list[dict[str, Any]],
+    tool_observations: list[dict[str, Any]],
+    tool_messages: list[dict[str, Any]],
+    response: LLMResponse,
+    turn_tokens: int,
+    total_tokens: int,
+    turn_ms: float,
+    status: str,
+) -> dict[str, Any]:
+    """Assemble a normalized step record passed to ContextProvider.after_step."""
+    return {
+        "step": step,
+        "goal": goal,
+        "cwd": str(cwd) if cwd else None,
+        "assistant_message": assistant_message,
+        "tool_calls": tool_calls,
+        "tool_observations": tool_observations,
+        "tool_messages": tool_messages,
+        "prompt_tokens": response.prompt_tokens,
+        "completion_tokens": response.completion_tokens,
+        "turn_tokens": turn_tokens,
+        "total_tokens": total_tokens,
+        "duration_ms": round(turn_ms, 2),
+        "status": status,
+    }

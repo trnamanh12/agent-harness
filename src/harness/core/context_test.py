@@ -33,3 +33,10 @@ def test_context_rejects_invalid_messages() -> None:
     ctx = SimpleContextProvider()
     with pytest.raises(ValueError, match="role"):
         ctx.add_message({"content": "no role"})
+
+
+async def test_simple_context_lifecycle_hooks_are_safe_noops() -> None:
+    ctx = SimpleContextProvider(system_prompt="sys")
+    await ctx.before_llm_call({"step": 1})
+    await ctx.after_step({"step": 1, "status": "completed"})
+    assert len(ctx.get_messages()) == 1

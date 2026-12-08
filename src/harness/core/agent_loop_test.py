@@ -108,3 +108,58 @@ async def test_concurrent_tool_calls_preserve_order_and_handle_malformed_json(
         assert "Invalid JSON" in tool_msgs[1]["content"]
     finally:
         sink.close()
+
+
+class RecordingContextProvider(SimpleContextProvider):
+    """Test ContextProvider recording before_llm_call and after_step payloads."""
+
+    def __init__(self) -> None:
+        super().__init__(system_prompt="base")
+        self.before_states: list[dict[str, Any]] = []
+        self.after_records: list[dict[str, Any]] = []
+
+    async def before_llm_call(self, state: dict[str, Any]) -> None:
+        self.before_states.append(state)
+        self.add_message({"role": "system", "content": f"hook-step-{state['step']}"})
+
+    async def after_step(self, step_record: dict[str, Any]) -> None:
+        self.after_records.append(step_record)
+
+
+async def test_context_lifecycle_hooks_called_around_llm_and_tools(tmp_path: Path) -> None:
+    turns = [
+        LLMResponse(
+            tool_calls=[ToolCall(id="c1", name="ping", arguments={})],
+            prompt_tokens=12,
+            completion_tokens=8,
+            total_tokens=20,
+        ),
+        LLMResponse(
+            content="Finished",
+            prompt_tokens=15,
+            completion_tokens=5,
+            total_tokens=20,
+        ),
+    ]
+    ctx = RecordingContextProvider()
+    llm = MockLLMClient(turns)
+    sink = JsonlEventSink(tmp_path / "run.jsonl")
+    try:
+        assert isinstance(ctx, SimpleContextProvider)
+        loop = BoundedAgentLoop(
+            llm=llm,
+            tools=StubToolExecutor(),
+            sink=sink,
+            context=ctx,
+        )
+        outcome = await loop.run("check hooks", cwd=tmp_path)
+        assert outcome["status"] == "completed"
+        assert [s["step"] for s in ctx.before_states] == [1, 2]
+        assert any(m.get("content") == "hook-step-1" for m in llm.recorded_calls[0]["messages"])
+        assert len(ctx.after_records) == 2
+        assert ctx.after_records[0]["status"] == "in_progress"
+        assert ctx.after_records[0]["tool_calls"][0]["name"] == "ping"
+        assert ctx.after_records[1]["status"] == "completed"
+        assert ctx.after_records[1]["tool_calls"] == []
+    finally:
+        sink.close()

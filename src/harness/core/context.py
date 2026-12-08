@@ -45,3 +45,11 @@ class SimpleContextProvider:
             return self._recorded_tokens
         total_chars = sum(len(json.dumps(m, default=str)) for m in self._messages)
         return max(1, total_chars // 4) if self._messages else 0
+
+    async def before_llm_call(self, state: dict[str, Any]) -> None:
+        """No-op pre-LLM hook for in-memory context."""
+        return None
+
+    async def after_step(self, step_record: dict[str, Any]) -> None:
+        """No-op post-step hook for in-memory context."""
+        return None
