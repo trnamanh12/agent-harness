@@ -178,7 +178,7 @@ def create_mcp_server(
         end_line: int | None = None,
         cwd: str | None = None,
     ) -> str:
-        """Read a file with line numbers."""
+        """Read a bounded 1-indexed inclusive line range [start_line, end_line]."""
         args = ReadFileArgs(path=path, start_line=start_line, end_line=end_line, cwd=cwd)
         return do_read_file(args, base_cwd=resolved_cwd)
 
@@ -191,7 +191,7 @@ def create_mcp_server(
         new_text: str,
         cwd: str | None = None,
     ) -> str:
-        """Edit a line range in a file when expected_text matches."""
+        """Patch 1-indexed [start_line, end_line] when raw expected_text matches."""
         args = EditFileArgs(
             path=path,
             start_line=start_line,
@@ -208,7 +208,7 @@ def create_mcp_server(
         timeout: float = 30.0,
         cwd: str | None = None,
     ) -> str:
-        """Run a shell command and return JSON exit_code, stdout, stderr, timed_out."""
+        """Run a shell command (0-300s timeout) returning JSON exit_code, stdout, stderr."""
         args = RunShellArgs(command=command, timeout=timeout, cwd=cwd)
         result = await do_run_shell(args, base_cwd=resolved_cwd, runner=active_runner)
         return json.dumps(result)
@@ -219,7 +219,7 @@ def create_mcp_server(
         message: str | None = None,
         cwd: str | None = None,
     ) -> str:
-        """Run constrained git status, diff, or commit."""
+        """Run git 'status', 'diff', or 'commit' (commit requires a non-empty message)."""
         args = GitOpsArgs(operation=operation, message=message, cwd=cwd)  # type: ignore[arg-type]
         result = await do_git_ops(args, base_cwd=resolved_cwd, runner=active_runner)
         return json.dumps(result)

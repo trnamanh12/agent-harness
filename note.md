@@ -161,3 +161,22 @@ This document records the step-by-step evolutionary build of `agent-harness` at 
    - Added [test_resume_crash.py](tests/e2e/test_resume_crash.py) proving `SIGKILL` at step 4 followed by `--resume` completes with zero duplicate tool executions.
    - `uv run ruff format --check src tests benchmarks && uv run ruff check src tests benchmarks` passed (`61 files already formatted`, `All checks passed!`).
    - `uv run pytest -v` passed (**54 passed in 20.90s**).
+
+---
+
+## Stage 3: Token Budget Guard, Cache-Safe Compaction & Prompt Tuning
+**Commits:** `TokenBudgetGuard`, Two-Tier `ContextCompactor`, and prompt/tool description tuning
+
+### Actions Taken
+1. **Token Budget Guard & Prefix-Cache Invariance:**
+   - Added `tiktoken` dependency in [pyproject.toml](pyproject.toml).
+   - [token_budget.py](src/harness/context/token_budget.py) & [token_budget_test.py](src/harness/context/token_budget_test.py): Implemented `TokenBudgetGuard` counting static prefix, dynamic history, and tool-schema tokens, computing a canonical `prefix_hash`, and triggering compaction at `70%` of context budget.
+2. **Two-Tier Prompt-Cache-Safe Compactor:**
+   - [compactor.py](src/harness/context/compactor.py) & [compactor_test.py](src/harness/context/compactor_test.py): Implemented `ContextCompactor` keeping static system prompt, `.agent/memory.md`, tool definitions, original user goal, and the last 4 steps untouched:
+     - **Tier 1 (Zero LLM cost):** Replaces older tool outputs with compact 3-line stubs preserving file paths/commands and error codes.
+     - **Tier 2 (LLM summary):** Summarizes older middle turns only if still >= 70% after Tier 1.
+   - [session_context.py](src/harness/context/session_context.py): Wired `TokenBudgetGuard` and `ContextCompactor` into `before_llm_call()`.
+3. **Prompt & Tool Description Tuning:**
+   - [schemas.py](src/harness/core/schemas.py), [registry.py](src/harness/tools/registry.py), and [mcp_server.py](src/harness/tools/mcp_server.py): Tightened `LoopConfig.system_prompt` and MCP tool descriptions (`search_tools`, `read_file`, `edit_file`, `run_shell`, `git_ops`) to prevent 1-indexed range errors and `expected_text` prefix mistakes.
+4. **Verification:**
+   - Added [test_compaction_budget.py](tests/e2e/test_compaction_budget.py) verifying a noisy 25-step run stays flat under cap with an invariant `prefix_hash` and preserved original goal.

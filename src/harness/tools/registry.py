@@ -39,13 +39,18 @@ SEARCH_TOOLS_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "search_tools",
-        "description": "Search available MCP tools by keyword and activate matching schemas.",
+        "description": (
+            "Search and activate MCP tool schemas by keyword (use '' to list all tools)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Keyword to match against tool names and descriptions.",
+                    "description": (
+                        "Case-insensitive keyword matching tool names/descriptions "
+                        "(e.g. 'read', 'edit', 'shell', 'git', or '' for all)."
+                    ),
                 }
             },
             "required": ["query"],

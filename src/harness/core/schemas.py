@@ -44,7 +44,12 @@ class LoopConfig(BaseModel):
 
     max_steps: int = Field(default=15, ge=1)
     max_tokens: int = Field(default=100_000, ge=1)
-    system_prompt: str = "You are a helpful coding assistant."
+    system_prompt: str = (
+        "You are a precise coding assistant. Discover tools with search_tools before calling them. "
+        "Read only bounded line ranges or symbols instead of full large files. "
+        "For edit_file, pass 1-indexed inclusive start_line/end_line and exact expected_text "
+        "without line-number prefixes. Verify fixes with targeted pytest and ruff checks."
+    )
 
 
 class RunOutcome(BaseModel):
