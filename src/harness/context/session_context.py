@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from harness.context.compactor import ContextCompactor
 from harness.context.repo_memory import RepoMemoryLoader, RepoMemoryResult
 from harness.context.session_store import SessionSnapshot, SessionStore
+from harness.context.token_budget import TokenBudgetGuard
 
 
 class SessionContextProvider:
@@ -24,6 +26,9 @@ class SessionContextProvider:
         resumed_tokens: int = 0,
         history_messages: list[dict[str, Any]] | None = None,
         max_messages: int = 200,
+        budget_guard: TokenBudgetGuard | None = None,
+        compactor: ContextCompactor | None = None,
+        context_token_limit: int | None = None,
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be >= 1")
@@ -37,6 +42,12 @@ class SessionContextProvider:
         self._resumed_tokens = resumed_tokens
         self._max_messages = max_messages
         self._recorded_tokens = resumed_tokens
+        self.budget_guard = budget_guard or TokenBudgetGuard()
+        self.compactor = compactor or ContextCompactor(budget_guard=self.budget_guard)
+        self._context_token_limit = context_token_limit
+        self.prefix_hashes: list[str] = []
+        self.compaction_events: list[dict[str, Any]] = []
+        self.last_prompt_tokens = 0
 
         self._static_prefix: list[dict[str, Any]] = []
         if system_prompt:
@@ -132,8 +143,38 @@ class SessionContextProvider:
         return max(1, total_chars // 4) if msgs else 0
 
     async def before_llm_call(self, state: dict[str, Any]) -> None:
-        """Reset per-step message buffer before the LLM turn."""
+        """Reset per-step buffer, measure tokens, and trigger compaction at 70% budget."""
         self._step_pending_messages.clear()
+        tool_schemas = state.get("tool_schemas")
+        limit = self._context_token_limit or int(state.get("max_tokens") or 100_000)
+        breakdown = self.budget_guard.measure(
+            static_prefix=self._static_prefix,
+            history=self._history,
+            tool_schemas=tool_schemas,
+        )
+        self.prefix_hashes.append(breakdown.prefix_hash)
+        self.last_prompt_tokens = breakdown.total_tokens
+
+        if self.budget_guard.should_compact(breakdown.total_tokens, limit):
+            result = await self.compactor.compact(
+                static_prefix=self._static_prefix,
+                history=self._history,
+                tool_schemas=tool_schemas,
+                context_limit=limit,
+            )
+            self._history = result.history
+            self.last_prompt_tokens = result.after_tokens
+            if result.tier1_applied > 0 or result.tier2_applied:
+                self.compaction_events.append(
+                    {
+                        "step": state.get("step"),
+                        "tier1_applied": result.tier1_applied,
+                        "tier2_applied": result.tier2_applied,
+                        "before_tokens": result.before_tokens,
+                        "after_tokens": result.after_tokens,
+                        "prefix_hash": breakdown.prefix_hash,
+                    }
+                )
 
     async def after_step(self, step_record: dict[str, Any]) -> None:
         """Persist completed step messages, tool calls, outputs, and tokens to SQLite WAL."""
