@@ -13,7 +13,7 @@ from harness.contracts.runtime import CommandRunner
 from harness.core.agent_loop import ToolExecutor
 from harness.core.schemas import ToolObservation
 from harness.hooks.policy import SecurityPolicy
-from harness.indexing.repo_map import RepoMapIndex
+from harness.indexing.hybrid_search import HybridCodeSearch
 from harness.tools.mcp_server import LocalCommandRunner, resolve_workspace_path
 
 ApprovalCallback = Callable[[str, dict[str, Any], str], bool]
@@ -26,11 +26,11 @@ def default_deny_callback(tool_name: str, arguments: dict[str, Any], reason: str
 
 
 def default_index_sync_hook(target: Path, base_cwd: Path) -> None:
-    """Re-parse and re-index a single edited Python file into .agent/index.db."""
+    """Re-parse and re-embed a single edited Python file into .agent/index.db."""
     if target.suffix != ".py" or not target.is_file():
         return
-    with RepoMapIndex(base_cwd / ".agent" / "index.db", root=base_cwd) as index:
-        index.index_file(target, root=base_cwd)
+    with HybridCodeSearch(base_cwd / ".agent" / "index.db", root=base_cwd) as searcher:
+        searcher.index_file(target, root=base_cwd)
 
 
 class HookedToolExecutor:

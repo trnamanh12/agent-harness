@@ -230,6 +230,7 @@ def test_all_tools_classified_in_failure_modes_and_policy() -> None:
     assert interactive.evaluate("search_tools", {"query": "read"}).action == "allow"
     assert interactive.evaluate("read_file", {"path": "README.md"}).action == "allow"
     assert interactive.evaluate("repo_map", {"max_tokens": 500}).action == "allow"
+    assert interactive.evaluate("search_code", {"query": "paginate", "top_k": 5}).action == "allow"
     assert (
         interactive.evaluate("read_symbol", {"file_path": "a.py", "symbol_name": "f"}).action
         == "allow"

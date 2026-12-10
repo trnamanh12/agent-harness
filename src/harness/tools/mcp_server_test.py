@@ -12,6 +12,7 @@ from harness.tools.mcp_server import (
     do_read_symbol,
     do_repo_map,
     do_run_shell,
+    do_search_code,
 )
 from harness.tools.schemas import (
     EditFileArgs,
@@ -20,6 +21,7 @@ from harness.tools.schemas import (
     ReadSymbolArgs,
     RepoMapArgs,
     RunShellArgs,
+    SearchCodeArgs,
 )
 
 
@@ -91,3 +93,13 @@ def test_do_repo_map_and_do_read_symbol(tmp_path: Path) -> None:
         base_cwd=tmp_path,
     )
     assert sym == "1: def compute(x: int) -> int:\n2:     return x + 1"
+
+
+async def test_do_search_code_returns_ranked_hits(tmp_path: Path) -> None:
+    (tmp_path / "svc.py").write_text(
+        "def compute_invoice_total(qty: int, price: int) -> int:\n    return qty * price\n",
+        encoding="utf-8",
+    )
+    raw = await do_search_code(SearchCodeArgs(query="invoice total", top_k=3), base_cwd=tmp_path)
+    assert "compute_invoice_total" in raw
+    assert "svc.py" in raw

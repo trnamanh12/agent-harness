@@ -74,3 +74,11 @@ class ReadSymbolArgs(BaseModel):
     file_path: str = Field(min_length=1)
     symbol_name: str = Field(min_length=1)
     cwd: str | None = None
+
+
+class SearchCodeArgs(BaseModel):
+    """Arguments for hybrid keyword + vector AST code search."""
+
+    query: str = Field(min_length=1)
+    top_k: int = Field(default=5, ge=1, le=25)
+    cwd: str | None = None

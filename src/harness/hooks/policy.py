@@ -140,7 +140,7 @@ class SecurityPolicy:
                 reason=f"{tool_name} modifies workspace files.",
             )
 
-        if tool_name == "repo_map":
+        if tool_name in {"repo_map", "search_code"}:
             return PolicyDecision(action="allow")
 
         if tool_name == "run_shell":

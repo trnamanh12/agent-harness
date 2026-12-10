@@ -12,6 +12,7 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
 from harness.contracts.runtime import CommandRunner
+from harness.indexing.hybrid_search import HybridCodeSearch
 from harness.indexing.repo_map import RepoMapIndex
 from harness.resilience.process_runner import ProcessGroupRunner
 from harness.tools.schemas import (
@@ -21,6 +22,7 @@ from harness.tools.schemas import (
     ReadSymbolArgs,
     RepoMapArgs,
     RunShellArgs,
+    SearchCodeArgs,
 )
 
 
@@ -183,6 +185,27 @@ def do_read_symbol(args: ReadSymbolArgs, *, base_cwd: Path) -> str:
         return index.read_symbol(args.file_path, args.symbol_name, root=cwd)
 
 
+async def do_search_code(args: SearchCodeArgs, *, base_cwd: Path) -> str:
+    """Run hybrid keyword + vector AST code search and return compact ranked hits."""
+    cwd = Path(args.cwd).resolve() if args.cwd else base_cwd
+    with HybridCodeSearch(cwd / ".agent" / "index.db", root=cwd) as searcher:
+        hits = await searcher.search(args.query, top_k=args.top_k, root=cwd)
+    return json.dumps(
+        [
+            {
+                "file_path": h.rel_path,
+                "symbol_name": h.qualified_name,
+                "kind": h.kind,
+                "start_line": h.start_line,
+                "end_line": h.end_line,
+                "signature": h.signature,
+                "score": h.rrf_score,
+            }
+            for h in hits
+        ]
+    )
+
+
 def create_mcp_server(
     *,
     base_cwd: Path | None = None,
@@ -264,6 +287,16 @@ def create_mcp_server(
         """Read a single function, method (Class.method), or class with 1-indexed lines."""
         args = ReadSymbolArgs(file_path=file_path, symbol_name=symbol_name, cwd=cwd)
         return do_read_symbol(args, base_cwd=resolved_cwd)
+
+    @server.tool()
+    async def search_code(
+        query: str,
+        top_k: int = 5,
+        cwd: str | None = None,
+    ) -> str:
+        """Search AST symbols using parallel keyword + vector similarity with RRF."""
+        args = SearchCodeArgs(query=query, top_k=top_k, cwd=cwd)
+        return await do_search_code(args, base_cwd=resolved_cwd)
 
     return server
 
