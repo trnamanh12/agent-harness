@@ -128,6 +128,9 @@ def test_layer_dependency_boundaries() -> None:
         elif layer == "context":
             forbidden = harness_deps & {"cli", "tools", "hooks"}
             assert not forbidden, f"{rel} violates context boundary: {sorted(forbidden)}"
+        elif layer == "indexing":
+            forbidden = harness_deps & {"cli", "tools", "hooks"}
+            assert not forbidden, f"{rel} violates indexing boundary: {sorted(forbidden)}"
 
         if rel.as_posix() == "hooks/policy.py":
             bad_io = {_top_package(m) for m in imports} & FORBIDDEN_POLICY_IMPORTS
@@ -155,7 +158,7 @@ def test_capability_packages_have_colocated_tests() -> None:
     misplaced = [p for p in SRC_HARNESS.rglob("test_*.py") if "__pycache__" not in p.parts]
     assert misplaced == [], f"Use colocated '*_test.py' naming inside src/harness: {misplaced}"
 
-    for pkg in ("cli", "context", "contracts", "core", "hooks", "resilience", "tools"):
+    for pkg in ("cli", "context", "contracts", "core", "hooks", "indexing", "resilience", "tools"):
         pkg_dir = SRC_HARNESS / pkg
         tests = list(pkg_dir.glob("*_test.py"))
         assert tests, f"Capability package '{pkg}' is missing colocated *_test.py unit tests"
@@ -226,6 +229,14 @@ def test_all_tools_classified_in_failure_modes_and_policy() -> None:
     # Safe / Read-Only tools are allowed
     assert interactive.evaluate("search_tools", {"query": "read"}).action == "allow"
     assert interactive.evaluate("read_file", {"path": "README.md"}).action == "allow"
+    assert interactive.evaluate("repo_map", {"max_tokens": 500}).action == "allow"
+    assert (
+        interactive.evaluate("read_symbol", {"file_path": "a.py", "symbol_name": "f"}).action
+        == "allow"
+    )
+    assert (
+        headless.evaluate("read_symbol", {"file_path": ".env", "symbol_name": "x"}).action == "deny"
+    )
     assert interactive.evaluate("git_ops", {"operation": "status"}).action == "allow"
     assert interactive.evaluate("git_ops", {"operation": "diff"}).action == "allow"
 

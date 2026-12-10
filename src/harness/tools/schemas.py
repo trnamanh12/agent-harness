@@ -59,3 +59,18 @@ class GitOpsArgs(BaseModel):
         if self.operation == "commit" and (not self.message or not self.message.strip()):
             raise ValueError("commit operation requires a non-empty message")
         return self
+
+
+class RepoMapArgs(BaseModel):
+    """Arguments for rendering a compact AST symbol map of the repository."""
+
+    max_tokens: int = Field(default=1000, ge=50, le=20_000)
+    cwd: str | None = None
+
+
+class ReadSymbolArgs(BaseModel):
+    """Arguments for reading a single function, method, or class by name."""
+
+    file_path: str = Field(min_length=1)
+    symbol_name: str = Field(min_length=1)
+    cwd: str | None = None

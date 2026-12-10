@@ -12,8 +12,16 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
 from harness.contracts.runtime import CommandRunner
+from harness.indexing.repo_map import RepoMapIndex
 from harness.resilience.process_runner import ProcessGroupRunner
-from harness.tools.schemas import EditFileArgs, GitOpsArgs, ReadFileArgs, RunShellArgs
+from harness.tools.schemas import (
+    EditFileArgs,
+    GitOpsArgs,
+    ReadFileArgs,
+    ReadSymbolArgs,
+    RepoMapArgs,
+    RunShellArgs,
+)
 
 
 class LocalCommandRunner:
@@ -161,6 +169,20 @@ async def do_git_ops(
     }
 
 
+def do_repo_map(args: RepoMapArgs, *, base_cwd: Path) -> str:
+    """Return a compact AST symbol map capped at max_tokens."""
+    cwd = Path(args.cwd).resolve() if args.cwd else base_cwd
+    with RepoMapIndex(cwd / ".agent" / "index.db", root=cwd) as index:
+        return index.render_repo_map(max_tokens=args.max_tokens, root=cwd)
+
+
+def do_read_symbol(args: ReadSymbolArgs, *, base_cwd: Path) -> str:
+    """Return 1-indexed source lines for a specific function, method, or class."""
+    cwd = Path(args.cwd).resolve() if args.cwd else base_cwd
+    with RepoMapIndex(cwd / ".agent" / "index.db", root=cwd) as index:
+        return index.read_symbol(args.file_path, args.symbol_name, root=cwd)
+
+
 def create_mcp_server(
     *,
     base_cwd: Path | None = None,
@@ -223,6 +245,25 @@ def create_mcp_server(
         args = GitOpsArgs(operation=operation, message=message, cwd=cwd)  # type: ignore[arg-type]
         result = await do_git_ops(args, base_cwd=resolved_cwd, runner=active_runner)
         return json.dumps(result)
+
+    @server.tool()
+    def repo_map(
+        max_tokens: int = 1000,
+        cwd: str | None = None,
+    ) -> str:
+        """Return a compact AST symbol map of repository files and exact line ranges."""
+        args = RepoMapArgs(max_tokens=max_tokens, cwd=cwd)
+        return do_repo_map(args, base_cwd=resolved_cwd)
+
+    @server.tool()
+    def read_symbol(
+        file_path: str,
+        symbol_name: str,
+        cwd: str | None = None,
+    ) -> str:
+        """Read a single function, method (Class.method), or class with 1-indexed lines."""
+        args = ReadSymbolArgs(file_path=file_path, symbol_name=symbol_name, cwd=cwd)
+        return do_read_symbol(args, base_cwd=resolved_cwd)
 
     return server
 

@@ -126,19 +126,22 @@ class SecurityPolicy:
         cwd: Path | None = None,
     ) -> PolicyDecision:
         """Evaluate whether a tool call should be allowed, asked, or denied."""
-        if tool_name in {"read_file", "edit_file", "rewrite_function"}:
-            raw_path = str(arguments.get("path") or "")
+        if tool_name in {"read_file", "edit_file", "rewrite_function", "read_symbol"}:
+            raw_path = str(arguments.get("path") or arguments.get("file_path") or "")
             if raw_path and is_secret_path(raw_path, cwd=cwd):
                 return PolicyDecision(
                     action="deny",
                     reason=f"Access to protected secret path '{raw_path}' is blocked.",
                 )
-            if tool_name == "read_file":
+            if tool_name in {"read_file", "read_symbol"}:
                 return PolicyDecision(action="allow")
             return PolicyDecision(
                 action="allow" if self.non_interactive else "ask",
                 reason=f"{tool_name} modifies workspace files.",
             )
+
+        if tool_name == "repo_map":
+            return PolicyDecision(action="allow")
 
         if tool_name == "run_shell":
             cmd = str(arguments.get("command") or "")
