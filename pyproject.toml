@@ -10,6 +10,7 @@ dependencies = [
     "tiktoken>=0.14.0",
     "tree-sitter>=0.23",
     "tree-sitter-python>=0.23",
+    "sqlite-vec>=0.1.6",
 ]
 
 [dependency-groups]
