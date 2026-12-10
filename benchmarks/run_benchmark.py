@@ -16,6 +16,8 @@ from typing import Any
 
 from benchmarks.fixture_repo import build_fixture_repo
 from benchmarks.tasks import BENCHMARK_TASKS, BenchmarkTask
+from harness.context.session_context import SessionContextProvider
+from harness.context.session_store import SessionStore
 from harness.core.agent_loop import BoundedAgentLoop
 from harness.core.openai_client import LLMClient, OpenAIChatClient
 from harness.core.schemas import LLMResponse, LoopConfig, ToolCall
@@ -119,6 +121,74 @@ class _P1OfflinePolicyLLM:
         )
 
 
+class _P2OfflinePolicyLLM(_P1OfflinePolicyLLM):
+    """Project 2 agent policy: uses search_code + read_symbol instead of full-file reads."""
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> LLMResponse:
+        self.turn += 1
+        prompt_tokens = _estimate_tokens({"messages": messages, "tools": tools or []})
+
+        if self.turn == 1:
+            calls = [ToolCall(id="p2_search_tools", name="search_tools", arguments={"query": ""})]
+            return self._reply(prompt_tokens, tool_calls=calls)
+        if self.turn == 2:
+            calls = [
+                ToolCall(
+                    id="p2_search_code",
+                    name="search_code",
+                    arguments={"query": self.task.goal, "top_k": 5},
+                ),
+                ToolCall(
+                    id="p2_repro",
+                    name="run_shell",
+                    arguments={"command": f"{sys.executable} -m pytest -q {self.task.test_file}"},
+                ),
+            ]
+            return self._reply(prompt_tokens, tool_calls=calls)
+        if self.turn == 3:
+            calls = [
+                ToolCall(
+                    id=f"p2_read_sym_{idx}",
+                    name="read_symbol",
+                    arguments={"file_path": patch.path, "symbol_name": patch.symbol_name},
+                )
+                for idx, patch in enumerate(self.task.patches)
+            ]
+            return self._reply(prompt_tokens, tool_calls=calls)
+        if self.turn == 4:
+            calls = [
+                ToolCall(
+                    id=f"p2_edit_{idx}",
+                    name="edit_file",
+                    arguments={
+                        "path": patch.path,
+                        "start_line": patch.start_line,
+                        "end_line": patch.end_line,
+                        "expected_text": patch.expected_text,
+                        "new_text": patch.new_text,
+                    },
+                )
+                for idx, patch in enumerate(self.task.patches)
+            ]
+            return self._reply(prompt_tokens, tool_calls=calls)
+        if self.turn == 5:
+            calls = [
+                ToolCall(
+                    id="p2_verify",
+                    name="run_shell",
+                    arguments={"command": f"{sys.executable} -m pytest -q {self.task.test_file}"},
+                )
+            ]
+            return self._reply(prompt_tokens, tool_calls=calls)
+
+        msg = f"Fixed {self.task.task_id} via search_code + read_symbol and verified pytest."
+        return self._reply(prompt_tokens, content=msg)
+
+
 def _run_pytest_check(repo_dir: Path, test_file: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_dir)
@@ -136,6 +206,7 @@ def _run_pytest_check(repo_dir: Path, test_file: str) -> subprocess.CompletedPro
 async def _run_single_task(
     task: BenchmarkTask,
     *,
+    mode: str = "p1",
     live: bool = False,
     model: str = "gpt-4o-mini",
 ) -> tuple[dict[str, Any], int]:
@@ -172,7 +243,19 @@ async def _run_single_task(
                 request_executor=retry_with_jitter,
             )
         else:
-            llm = _P1OfflinePolicyLLM(task)
+            llm = _P2OfflinePolicyLLM(task) if mode == "p2" else _P1OfflinePolicyLLM(task)
+
+        loop_cfg = LoopConfig(max_steps=15, max_tokens=500_000)
+        store: SessionStore | None = None
+        context_provider: SessionContextProvider | None = None
+        if mode == "p2":
+            store = SessionStore(repo_dir / ".agent" / "sessions.db")
+            context_provider = SessionContextProvider.start(
+                store=store,
+                goal=task.goal,
+                cwd=repo_dir,
+                system_prompt=loop_cfg.system_prompt,
+            )
 
         sink = JsonlEventSink(workspace / "logs" / "run.jsonl")
         t0 = time.monotonic()
@@ -188,11 +271,19 @@ async def _run_single_task(
                     llm=llm,
                     tools=hooked,
                     sink=sink,
-                    config=LoopConfig(max_steps=15, max_tokens=500_000),
+                    context=context_provider,
+                    config=loop_cfg,
                 )
                 outcome = await loop.run(task.goal, cwd=repo_dir)
+                if store is not None and context_provider is not None:
+                    store.mark_status(
+                        context_provider.session_id,
+                        str(outcome.get("status", "error")),
+                    )
         finally:
             sink.close()
+            if store is not None:
+                store.close()
         latency_sec = round(time.monotonic() - t0, 4)
 
         post_check = _run_pytest_check(repo_dir, task.test_file)
@@ -214,15 +305,16 @@ async def run_benchmark_suite(
     mode: str = "p1",
     live: bool = False,
     model: str = "gpt-4o-mini",
+    baseline_path: Path = Path("benchmarks/p1_baseline.json"),
 ) -> dict[str, Any]:
     """Execute all 5 benchmark tasks and aggregate KPI metrics."""
-    if mode != "p1":
-        raise ValueError(f"Unsupported benchmark mode '{mode}' in Stage 1 (expected 'p1').")
+    if mode not in {"p1", "p2"}:
+        raise ValueError(f"Unsupported benchmark mode '{mode}' (expected 'p1' or 'p2').")
 
     results: list[dict[str, Any]] = []
     repo_file_count = 0
     for task in BENCHMARK_TASKS:
-        record, file_count = await _run_single_task(task, live=live, model=model)
+        record, file_count = await _run_single_task(task, mode=mode, live=live, model=model)
         repo_file_count = file_count
         results.append(record)
 
@@ -231,34 +323,53 @@ async def run_benchmark_suite(
     total_tokens = sum(r["total_tokens"] for r in results)
     total_steps = sum(r["steps"] for r in results)
     total_latency_sec = round(sum(r["latency_sec"] for r in results), 4)
+    pass_rate = round(passed_tasks / total_tasks, 4) if total_tasks else 0.0
 
-    return {
+    summary: dict[str, Any] = {
         "mode": mode,
         "live": live,
         "repo_file_count": repo_file_count,
         "total_tasks": total_tasks,
         "passed_tasks": passed_tasks,
-        "pass_rate": round(passed_tasks / total_tasks, 4) if total_tasks else 0.0,
+        "pass_rate": pass_rate,
         "total_tokens": total_tokens,
         "steps": total_steps,
         "avg_steps": round(total_steps / total_tasks, 2) if total_tasks else 0.0,
         "latency_sec": total_latency_sec,
         "tasks": results,
     }
+    if mode == "p2" and baseline_path.is_file():
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        p1_tokens = int(baseline.get("total_tokens") or 0)
+        p1_pass_rate = float(baseline.get("pass_rate") or 0.0)
+        reduction = round((1.0 - (total_tokens / p1_tokens)) * 100.0, 2) if p1_tokens > 0 else 0.0
+        summary["comparison"] = {
+            "p1_total_tokens": p1_tokens,
+            "p2_total_tokens": total_tokens,
+            "token_reduction_pct": reduction,
+            "p1_pass_rate": p1_pass_rate,
+            "p2_pass_rate": pass_rate,
+        }
+    return summary
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for running the golden benchmark suite."""
     parser = argparse.ArgumentParser(description="Run agent-harness benchmark suite")
-    parser.add_argument("--mode", choices=["p1"], default="p1")
-    parser.add_argument("--out", type=Path, default=Path("benchmarks/p1_baseline.json"))
+    parser.add_argument("--mode", choices=["p1", "p2"], default="p1")
+    parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--model", default="gpt-4o-mini")
     args = parser.parse_args(list(argv) if argv is not None else None)
+    out_path = args.out or (
+        Path("benchmarks/p2_results.json")
+        if args.mode == "p2"
+        else Path("benchmarks/p1_baseline.json")
+    )
 
     summary = asyncio.run(run_benchmark_suite(mode=args.mode, live=args.live, model=args.model))
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     sys.stdout.write(
         f"Benchmark ({summary['mode']}): "
@@ -266,7 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"({summary['passed_tasks']}/{summary['total_tasks']}), "
         f"total_tokens={summary['total_tokens']}, "
         f"steps={summary['steps']}, "
-        f"latency_sec={summary['latency_sec']:.2f}s -> {args.out}\n"
+        f"latency_sec={summary['latency_sec']:.2f}s -> {out_path}\n"
     )
     return 0 if summary["passed_tasks"] == summary["total_tasks"] else 1
 
