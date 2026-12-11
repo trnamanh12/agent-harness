@@ -1,0 +1,40 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug: Topic Research (CLI + MCP Subprocess)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "module": "harness.cli.main",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "subProcess": true,
+      "justMyCode": false,
+      "args": [
+        "run",
+        "Research Python 3.13 free-threading and write a cited summary to report.md",
+        "--cwd",
+        "/tmp/research-sandbox",
+        "--non-interactive"
+      ]
+    },
+    {
+      "name": "Debug: E2E Topic Research Test (pytest)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "module": "pytest",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+      "subProcess": true,
+      "justMyCode": false,
+      "args": [
+        "-s",
+        "tests/e2e/test_topic_research.py"
+      ]
+    }
+  ]
+}
