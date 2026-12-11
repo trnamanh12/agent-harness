@@ -17,7 +17,12 @@ from harness.core.openai_client import MockLLMClient, OpenAIChatClient
 from harness.core.schemas import LLMResponse
 
 
-def test_cli_parser_and_missing_report_returns_1(tmp_path: Path) -> None:
+def test_cli_parser_and_missing_report_returns_1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    monkeypatch.chdir(tmp_path)
     parser = build_parser()
     parsed = parser.parse_args(["run", "Fix tests", "--non-interactive", "--max-steps", "5"])
     assert parsed.goal == "Fix tests"

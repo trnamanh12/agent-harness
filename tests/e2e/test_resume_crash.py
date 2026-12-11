@@ -131,6 +131,10 @@ def test_e2e_sigkill_at_step_4_and_resume_with_zero_duplicate_tools(tmp_path: Pa
     env = dict(os.environ)
     env["OPENAI_API_KEY"] = "sk-test-offline"
     env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+    # Pin OpenAI provider/model so a local developer .env cannot redirect this offline test.
+    env["HARNESS_PROVIDER"] = "openai"
+    env["HARNESS_MODEL"] = "gpt-4o-mini"
+    env["HARNESS_THINKING_LEVEL"] = ""
 
     try:
         proc = subprocess.Popen(
