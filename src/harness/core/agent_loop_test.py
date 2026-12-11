@@ -163,3 +163,28 @@ async def test_context_lifecycle_hooks_called_around_llm_and_tools(tmp_path: Pat
         assert ctx.after_records[1]["tool_calls"] == []
     finally:
         sink.close()
+
+
+async def test_loop_preserves_extra_content_on_assistant_tool_calls(tmp_path: Path) -> None:
+    meta = {"google": {"thought_signature": "YWJj"}}
+    turns = [
+        LLMResponse(
+            tool_calls=[
+                ToolCall(id="c1", name="ping", arguments={}, extra_content=meta),
+            ],
+            total_tokens=15,
+        ),
+        LLMResponse(content="Done", total_tokens=10),
+    ]
+    llm = MockLLMClient(turns)
+    ctx = SimpleContextProvider()
+    sink = JsonlEventSink(tmp_path / "run.jsonl")
+    try:
+        loop = BoundedAgentLoop(llm=llm, tools=StubToolExecutor(), sink=sink, context=ctx)
+        outcome = await loop.run("preserve extra content")
+        assert outcome["status"] == "completed"
+        turn2_msgs = llm.recorded_calls[1]["messages"]
+        assistant_msgs = [m for m in turn2_msgs if m["role"] == "assistant"]
+        assert assistant_msgs[0]["tool_calls"][0]["extra_content"] == meta
+    finally:
+        sink.close()

@@ -137,8 +137,9 @@ class BoundedAgentLoop:
                     "content": response.content,
                 }
                 if response.tool_calls:
-                    assistant_msg["tool_calls"] = [
-                        {
+                    serialized_calls: list[dict[str, Any]] = []
+                    for tc in response.tool_calls:
+                        tc_entry: dict[str, Any] = {
                             "id": tc.id,
                             "type": "function",
                             "function": {
@@ -148,8 +149,10 @@ class BoundedAgentLoop:
                                 else json.dumps(tc.arguments),
                             },
                         }
-                        for tc in response.tool_calls
-                    ]
+                        if tc.extra_content is not None:
+                            tc_entry["extra_content"] = tc.extra_content
+                        serialized_calls.append(tc_entry)
+                    assistant_msg["tool_calls"] = serialized_calls
                 self.context.add_message(assistant_msg)
 
                 if not response.tool_calls:

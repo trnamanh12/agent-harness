@@ -26,6 +26,7 @@ async def test_openai_client_parses_tool_calls_and_malformed_json() -> None:
                                 {
                                     "id": "call_1",
                                     "type": "function",
+                                    "extra_content": {"google": {"thought_signature": "c2ln"}},
                                     "function": {
                                         "name": "read_file",
                                         "arguments": '{"path": "a.py"}',
@@ -55,6 +56,7 @@ async def test_openai_client_parses_tool_calls_and_malformed_json() -> None:
     assert resp.total_tokens == 15
     assert len(resp.tool_calls) == 2
     assert resp.tool_calls[0].arguments == {"path": "a.py"}
+    assert resp.tool_calls[0].extra_content == {"google": {"thought_signature": "c2ln"}}
     assert resp.tool_calls[0].parse_error is None
     assert resp.tool_calls[1].parse_error is not None
     assert "Invalid JSON" in resp.tool_calls[1].parse_error

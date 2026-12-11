@@ -15,6 +15,7 @@ class ToolCall(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     raw_arguments: str | None = None
     parse_error: str | None = None
+    extra_content: dict[str, Any] | None = None
 
 
 class ToolObservation(BaseModel):

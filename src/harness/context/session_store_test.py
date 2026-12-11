@@ -56,6 +56,49 @@ def test_session_store_uses_wal_and_persists_steps_idempotently(tmp_path: Path) 
         store.close()
 
 
+def test_session_store_preserves_extra_content_for_resume(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / ".agent" / "sessions.db")
+    try:
+        sid = store.create_session(goal="Resume with signature", cwd=tmp_path, session_id="sig_1")
+        meta = {"google": {"thought_signature": "3q2+7w=="}}
+        store.record_step(
+            session_id=sid,
+            step_num=1,
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "tc_sig",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+                            "extra_content": meta,
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "tc_sig", "name": "read_file", "content": "1: ok"},
+            ],
+            tool_calls=[
+                {
+                    "id": "tc_sig",
+                    "name": "read_file",
+                    "arguments": {"path": "a.py"},
+                    "extra_content": meta,
+                }
+            ],
+            tool_outputs=[{"tool_call_id": "tc_sig", "name": "read_file", "ok": True}],
+            prompt_tokens=10,
+            completion_tokens=5,
+            total_tokens=15,
+            status="in_progress",
+        )
+        snap = store.load_session(sid)
+        assert snap.messages[0]["tool_calls"][0]["extra_content"] == meta
+    finally:
+        store.close()
+
+
 def test_session_store_raises_on_missing_session_or_bad_input(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "sessions.db")
     try:

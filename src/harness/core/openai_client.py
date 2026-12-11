@@ -29,16 +29,19 @@ def _parse_tool_call(raw: dict[str, Any]) -> ToolCall:
     fn = raw.get("function") or {}
     name = str(fn.get("name") or "unknown_tool")
     raw_args = fn.get("arguments")
+    extra_raw = raw.get("extra_content")
+    extra_content = dict(extra_raw) if isinstance(extra_raw, dict) else None
     if isinstance(raw_args, dict):
-        return ToolCall(id=call_id, name=name, arguments=raw_args)
+        return ToolCall(id=call_id, name=name, arguments=raw_args, extra_content=extra_content)
     if raw_args is None or raw_args == "":
-        return ToolCall(id=call_id, name=name, arguments={})
+        return ToolCall(id=call_id, name=name, arguments={}, extra_content=extra_content)
     if not isinstance(raw_args, str):
         return ToolCall(
             id=call_id,
             name=name,
             raw_arguments=str(raw_args),
             parse_error="Tool arguments must be a JSON object string.",
+            extra_content=extra_content,
         )
     try:
         parsed = json.loads(raw_args)
@@ -48,6 +51,7 @@ def _parse_tool_call(raw: dict[str, Any]) -> ToolCall:
             name=name,
             raw_arguments=raw_args,
             parse_error=f"Invalid JSON: {exc}",
+            extra_content=extra_content,
         )
     if not isinstance(parsed, dict):
         return ToolCall(
@@ -55,8 +59,15 @@ def _parse_tool_call(raw: dict[str, Any]) -> ToolCall:
             name=name,
             raw_arguments=raw_args,
             parse_error="Tool arguments JSON must decode to an object.",
+            extra_content=extra_content,
         )
-    return ToolCall(id=call_id, name=name, arguments=parsed, raw_arguments=raw_args)
+    return ToolCall(
+        id=call_id,
+        name=name,
+        arguments=parsed,
+        raw_arguments=raw_args,
+        extra_content=extra_content,
+    )
 
 
 class OpenAIChatClient:
