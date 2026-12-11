@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from benchmarks.fixture_repo import build_fixture_repo
 from benchmarks.run_benchmark import run_benchmark_suite
 from benchmarks.tasks import BENCHMARK_TASKS
@@ -36,3 +38,17 @@ async def test_p1_baseline_benchmark_runs_cleanly() -> None:
     assert summary["pass_rate"] == 1.0
     assert summary["total_tokens"] > 0
     assert summary["steps"] == 30
+
+
+async def test_benchmark_live_gemini_requires_gemini_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        await run_benchmark_suite(
+            mode="p1",
+            live=True,
+            model="gemini-2.5-flash",
+            provider="gemini",
+            thinking_level="medium",
+        )

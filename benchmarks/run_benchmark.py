@@ -16,17 +16,18 @@ from typing import Any
 
 from benchmarks.fixture_repo import build_fixture_repo
 from benchmarks.tasks import BENCHMARK_TASKS, BenchmarkTask
+from harness.cli.main import build_llm_client
 from harness.context.session_context import SessionContextProvider
 from harness.context.session_store import SessionStore
 from harness.core.agent_loop import BoundedAgentLoop
-from harness.core.openai_client import LLMClient, OpenAIChatClient
+from harness.core.gemini_client import ThinkingLevelOption
+from harness.core.openai_client import LLMClient
 from harness.core.schemas import LLMResponse, LoopConfig, ToolCall
 from harness.core.telemetry import JsonlEventSink
 from harness.hooks.pipeline import HookedToolExecutor
 from harness.hooks.policy import DEFAULT_ALLOWLIST, SecurityPolicy
 from harness.resilience.edit_fallback import TieredEditExecutor
 from harness.resilience.process_runner import ProcessGroupRunner
-from harness.resilience.retry import retry_with_jitter
 from harness.tools.registry import DynamicToolRegistry, HarnessConfig, McpServerConfig
 
 
@@ -209,6 +210,8 @@ async def _run_single_task(
     mode: str = "p1",
     live: bool = False,
     model: str = "gpt-4o-mini",
+    provider: str = "auto",
+    thinking_level: ThinkingLevelOption | None = None,
 ) -> tuple[dict[str, Any], int]:
     with tempfile.TemporaryDirectory(prefix=f"bench_{task.task_id}_") as tmp:
         workspace = Path(tmp)
@@ -233,14 +236,10 @@ async def _run_single_task(
         policy = SecurityPolicy(non_interactive=True, command_allowlist=DEFAULT_ALLOWLIST)
         llm: LLMClient
         if live:
-            api_key = os.environ.get("OPENAI_API_KEY", "")
-            if not api_key:
-                raise RuntimeError("OPENAI_API_KEY is required when --live is enabled.")
-            llm = OpenAIChatClient(
-                api_key=api_key,
+            llm = build_llm_client(
                 model=model,
-                base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                request_executor=retry_with_jitter,
+                provider=provider,
+                thinking_level=thinking_level,
             )
         else:
             llm = _P2OfflinePolicyLLM(task) if mode == "p2" else _P1OfflinePolicyLLM(task)
@@ -305,6 +304,8 @@ async def run_benchmark_suite(
     mode: str = "p1",
     live: bool = False,
     model: str = "gpt-4o-mini",
+    provider: str = "auto",
+    thinking_level: ThinkingLevelOption | None = None,
     baseline_path: Path = Path("benchmarks/p1_baseline.json"),
 ) -> dict[str, Any]:
     """Execute all 5 benchmark tasks and aggregate KPI metrics."""
@@ -314,7 +315,14 @@ async def run_benchmark_suite(
     results: list[dict[str, Any]] = []
     repo_file_count = 0
     for task in BENCHMARK_TASKS:
-        record, file_count = await _run_single_task(task, mode=mode, live=live, model=model)
+        record, file_count = await _run_single_task(
+            task,
+            mode=mode,
+            live=live,
+            model=model,
+            provider=provider,
+            thinking_level=thinking_level,
+        )
         repo_file_count = file_count
         results.append(record)
 
@@ -360,6 +368,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--model", default="gpt-4o-mini")
+    parser.add_argument("--provider", choices=["auto", "openai", "gemini"], default="auto")
+    parser.add_argument(
+        "--thinking-level",
+        choices=["low", "medium", "high"],
+        default=None,
+        help="Gemini thinking depth (low, medium, high)",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     out_path = args.out or (
         Path("benchmarks/p2_results.json")
@@ -367,7 +382,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         else Path("benchmarks/p1_baseline.json")
     )
 
-    summary = asyncio.run(run_benchmark_suite(mode=args.mode, live=args.live, model=args.model))
+    summary = asyncio.run(
+        run_benchmark_suite(
+            mode=args.mode,
+            live=args.live,
+            model=args.model,
+            provider=args.provider,
+            thinking_level=args.thinking_level,
+        )
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 

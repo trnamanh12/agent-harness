@@ -8,12 +8,13 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from harness.cli.kpi import compute_kpi_report, format_kpi_report
 from harness.context.session_context import SessionContextProvider
 from harness.context.session_store import SessionStore
 from harness.core.agent_loop import BoundedAgentLoop
+from harness.core.gemini_client import GeminiChatClient, ThinkingLevelOption
 from harness.core.openai_client import LLMClient, OpenAIChatClient
 from harness.core.schemas import LoopConfig
 from harness.core.skills import SkillLoader
@@ -49,6 +50,51 @@ def _load_config(config_path: Path) -> HarnessConfig:
     )
 
 
+def resolve_provider(provider: str, model: str) -> Literal["openai", "gemini"]:
+    """Resolve LLM provider from explicit flag or model prefix."""
+    normalized = provider.strip().lower()
+    if normalized == "auto":
+        return "gemini" if model.strip().lower().startswith("gemini") else "openai"
+    if normalized in {"openai", "gemini"}:
+        return normalized  # type: ignore[return-value]
+    raise ValueError(f"Unsupported provider '{provider}' (expected 'auto', 'openai', or 'gemini').")
+
+
+def build_llm_client(
+    *,
+    model: str,
+    provider: str = "auto",
+    base_url: str | None = None,
+    thinking_level: ThinkingLevelOption | None = None,
+) -> LLMClient:
+    """Construct OpenAIChatClient or GeminiChatClient from validated CLI and env inputs."""
+    selected = resolve_provider(provider, model)
+    if selected == "gemini":
+        if base_url is not None:
+            raise ValueError("--base-url is only supported with --provider openai.")
+        api_key = os.environ.get("GEMINI_API_KEY", "")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY environment variable is required.")
+        return GeminiChatClient(
+            api_key=api_key,
+            model=model,
+            thinking_level=thinking_level,
+            request_executor=retry_with_jitter,
+        )
+
+    if thinking_level is not None:
+        raise ValueError("--thinking-level is only supported with --provider gemini.")
+    api_key = os.environ.get("OPENAI_API_KEY", "")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY environment variable is required.")
+    return OpenAIChatClient(
+        api_key=api_key,
+        model=model,
+        base_url=base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        request_executor=retry_with_jitter,
+    )
+
+
 async def run_agent_session(
     *,
     goal: str | None = None,
@@ -59,7 +105,9 @@ async def run_agent_session(
     config_path: Path = Path("harness.config.json"),
     log_path: Path = Path("logs/run.jsonl"),
     model: str = "gpt-4o-mini",
+    provider: str = "auto",
     base_url: str | None = None,
+    thinking_level: ThinkingLevelOption | None = None,
     llm_client: LLMClient | None = None,
     resume_session_id: str | None = None,
     session_id: str | None = None,
@@ -72,14 +120,11 @@ async def run_agent_session(
 
     active_llm = llm_client
     if active_llm is None:
-        api_key = os.environ.get("OPENAI_API_KEY", "")
-        if not api_key:
-            raise RuntimeError("OPENAI_API_KEY environment variable is required.")
-        active_llm = OpenAIChatClient(
-            api_key=api_key,
+        active_llm = build_llm_client(
             model=model,
-            base_url=base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-            request_executor=retry_with_jitter,
+            provider=provider,
+            base_url=base_url,
+            thinking_level=thinking_level,
         )
 
     loop_config = LoopConfig(max_steps=max_steps, max_tokens=max_tokens)
@@ -151,7 +196,14 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--config", type=Path, default=Path("harness.config.json"))
     run_p.add_argument("--log", type=Path, default=Path("logs/run.jsonl"))
     run_p.add_argument("--model", default="gpt-4o-mini")
+    run_p.add_argument("--provider", choices=["auto", "openai", "gemini"], default="auto")
     run_p.add_argument("--base-url", default=None)
+    run_p.add_argument(
+        "--thinking-level",
+        choices=["low", "medium", "high"],
+        default=None,
+        help="Gemini thinking depth (low, medium, high)",
+    )
     run_p.add_argument("--resume", dest="resume_session_id", default=None, help="Resume session ID")
     run_p.add_argument("--session-id", default=None, help="Explicit session ID for persistence")
     run_p.add_argument("--session-db", type=Path, default=None, help="SQLite session DB path")
@@ -186,7 +238,9 @@ def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = No
                 config_path=args.config,
                 log_path=args.log,
                 model=args.model,
+                provider=args.provider,
                 base_url=args.base_url,
+                thinking_level=args.thinking_level,
                 llm_client=llm_client,
                 resume_session_id=args.resume_session_id,
                 session_id=args.session_id,
