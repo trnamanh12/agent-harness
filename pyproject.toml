@@ -11,6 +11,7 @@ dependencies = [
     "tree-sitter>=0.23",
     "tree-sitter-python>=0.23",
     "sqlite-vec>=0.1.6",
+    "google-genai>=3.9.0",
 ]
 
 [dependency-groups]
