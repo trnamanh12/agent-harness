@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -82,3 +83,41 @@ class SearchCodeArgs(BaseModel):
     query: str = Field(min_length=1)
     top_k: int = Field(default=5, ge=1, le=25)
     cwd: str | None = None
+
+
+class WriteFileArgs(BaseModel):
+    """Arguments for atomically creating or overwriting a workspace file."""
+
+    path: str = Field(min_length=1)
+    content: str
+    cwd: str | None = None
+
+
+class WebSearchArgs(BaseModel):
+    """Arguments for Gemini Google Search grounded web research."""
+
+    query: str = Field(min_length=1, max_length=400)
+    max_results: int = Field(default=5, ge=1, le=10)
+    cwd: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_non_blank_query(self) -> WebSearchArgs:
+        if not self.query.strip():
+            raise ValueError("query must be a non-empty string")
+        return self
+
+
+class FetchUrlArgs(BaseModel):
+    """Arguments for SSRF-guarded HTTP/HTTPS web page retrieval."""
+
+    url: str = Field(min_length=1, max_length=2048)
+    max_chars: int = Field(default=8000, ge=200, le=50_000)
+    timeout: float = Field(default=15.0, gt=0.0, le=60.0)
+    cwd: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_http_url(self) -> FetchUrlArgs:
+        parsed = urlparse(self.url.strip())
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("url must be a valid http:// or https:// URL with a hostname")
+        return self

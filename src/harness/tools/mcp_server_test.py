@@ -1,27 +1,36 @@
 """Unit tests for MCP server tool operations."""
 
+import json
 from pathlib import Path
 
+import httpx
 import pytest
+from pydantic import ValidationError
 
 from harness.tools.mcp_server import (
     LocalCommandRunner,
     do_edit_file,
+    do_fetch_url,
     do_git_ops,
     do_read_file,
     do_read_symbol,
     do_repo_map,
     do_run_shell,
     do_search_code,
+    do_web_search,
+    do_write_file,
 )
 from harness.tools.schemas import (
     EditFileArgs,
+    FetchUrlArgs,
     GitOpsArgs,
     ReadFileArgs,
     ReadSymbolArgs,
     RepoMapArgs,
     RunShellArgs,
     SearchCodeArgs,
+    WebSearchArgs,
+    WriteFileArgs,
 )
 
 
@@ -103,3 +112,88 @@ async def test_do_search_code_returns_ranked_hits(tmp_path: Path) -> None:
     raw = await do_search_code(SearchCodeArgs(query="invoice total", top_k=3), base_cwd=tmp_path)
     assert "compute_invoice_total" in raw
     assert "svc.py" in raw
+
+
+def test_do_write_file_creates_and_overwrites_atomically(tmp_path: Path) -> None:
+    msg = do_write_file(
+        WriteFileArgs(path="reports/summary.md", content="# Topic Report\n\nDetails.\n"),
+        base_cwd=tmp_path,
+    )
+    assert "Wrote" in msg
+    target = tmp_path / "reports" / "summary.md"
+    assert target.read_text(encoding="utf-8") == "# Topic Report\n\nDetails.\n"
+
+
+async def test_do_web_search_validates_and_returns_structured_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValidationError):
+        WebSearchArgs(query="   ")
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        await do_web_search(WebSearchArgs(query="python 3.13 features"))
+
+    async def fake_search(query: str, max_results: int) -> dict[str, object]:
+        return {
+            "query": query,
+            "search_queries": [query],
+            "summary": "Summary text",
+            "sources": [{"title": "Docs", "url": "https://docs.python.org"}][:max_results],
+        }
+
+    out = await do_web_search(WebSearchArgs(query="python", max_results=3), searcher=fake_search)
+    parsed = json.loads(out)
+    assert parsed["summary"] == "Summary text"
+    assert parsed["sources"][0]["url"] == "https://docs.python.org"
+
+
+async def test_do_fetch_url_strips_html_and_blocks_ssrf() -> None:
+    with pytest.raises(ValidationError):
+        FetchUrlArgs(url="file:///etc/passwd")
+
+    def public_resolver(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "redirect.example.com":
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest"})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text="<html><head><script>bad()</script></head><body><h1>Hello</h1><p>World</p></body></html>",
+        )
+
+    transport = httpx.MockTransport(handler)
+    raw = await do_fetch_url(
+        FetchUrlArgs(url="https://example.com/article", max_chars=500),
+        transport=transport,
+        resolver=public_resolver,
+    )
+    data = json.loads(raw)
+    assert data["status_code"] == 200
+    assert "Hello World" in data["text"]
+    assert "bad()" not in data["text"]
+
+    # Direct localhost, metadata IP, DNS-rebinding private IP, and redirect SSRF must be blocked.
+    for blocked in (
+        "http://localhost:8080/admin",
+        "http://127.0.0.1/secret",
+        "http://169.254.169.254/latest/meta-data",
+    ):
+        with pytest.raises(ValueError, match="Blocked"):
+            await do_fetch_url(FetchUrlArgs(url=blocked), transport=transport)
+
+    with pytest.raises(ValueError, match="Blocked SSRF target IP"):
+        await do_fetch_url(
+            FetchUrlArgs(url="https://rebind.example.com/"),
+            transport=transport,
+            resolver=lambda _h, _p: ["10.0.0.1"],
+        )
+
+    with pytest.raises(ValueError, match="Blocked"):
+        await do_fetch_url(
+            FetchUrlArgs(url="https://redirect.example.com/"),
+            transport=transport,
+            resolver=public_resolver,
+        )
