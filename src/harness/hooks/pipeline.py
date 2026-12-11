@@ -82,7 +82,7 @@ class HookedToolExecutor:
                 )
 
         obs = await self.inner.execute(name, arguments, cwd=cwd)
-        if obs.ok and name in {"edit_file", "rewrite_function"}:
+        if obs.ok and name in {"edit_file", "rewrite_function", "write_file"}:
             await self._run_ruff_post_hook(arguments, cwd=cwd, obs=obs)
             await self._run_live_index_sync(arguments, cwd=cwd)
         return obs

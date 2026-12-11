@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import posixpath
 import re
 import shlex
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
@@ -39,6 +41,9 @@ SECRET_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(^|/)\.git/config$"),
 )
 
+_BLOCKED_SSRF_HOSTS: frozenset[str] = frozenset({"localhost", "metadata.google.internal"})
+_BLOCKED_SSRF_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal")
+
 SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
 
 
@@ -65,6 +70,29 @@ def is_secret_path(raw: str, cwd: Path | None = None) -> bool:
         if any(pat.search(posix_cand) for pat in SECRET_PATH_PATTERNS):
             return True
     return False
+
+
+def is_ssrf_target_url(raw_url: str) -> bool:
+    """Return True if raw_url uses a non-http(s) scheme or targets a local/private host."""
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return True
+    host = parsed.hostname.lower().rstrip(".")
+    if host in _BLOCKED_SSRF_HOSTS or any(host.endswith(s) for s in _BLOCKED_SSRF_SUFFIXES):
+        return True
+    try:
+        addr = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    return not (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
 
 
 def _shell_references_secret(command: str, cwd: Path | None = None) -> bool:
@@ -126,7 +154,7 @@ class SecurityPolicy:
         cwd: Path | None = None,
     ) -> PolicyDecision:
         """Evaluate whether a tool call should be allowed, asked, or denied."""
-        if tool_name in {"read_file", "edit_file", "rewrite_function", "read_symbol"}:
+        if tool_name in {"read_file", "edit_file", "write_file", "rewrite_function", "read_symbol"}:
             raw_path = str(arguments.get("path") or arguments.get("file_path") or "")
             if raw_path and is_secret_path(raw_path, cwd=cwd):
                 return PolicyDecision(
@@ -141,6 +169,21 @@ class SecurityPolicy:
             )
 
         if tool_name in {"repo_map", "search_code"}:
+            return PolicyDecision(action="allow")
+
+        if tool_name == "web_search":
+            query = str(arguments.get("query") or "")
+            if not query.strip():
+                return PolicyDecision(action="deny", reason="web_search query must be non-empty.")
+            return PolicyDecision(action="allow")
+
+        if tool_name == "fetch_url":
+            raw_url = str(arguments.get("url") or "")
+            if not raw_url.strip() or is_ssrf_target_url(raw_url):
+                return PolicyDecision(
+                    action="deny",
+                    reason=f"Blocked SSRF or invalid URL '{raw_url}'.",
+                )
             return PolicyDecision(action="allow")
 
         if tool_name == "run_shell":

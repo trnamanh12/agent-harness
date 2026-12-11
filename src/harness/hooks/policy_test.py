@@ -29,3 +29,27 @@ def test_interactive_vs_non_interactive_allowlist() -> None:
     assert headless.evaluate("run_shell", {"command": "pytest -q"}).action == "allow"
     assert headless.evaluate("run_shell", {"command": "curl https://evil.com"}).action == "deny"
     assert headless.evaluate("run_shell", {"command": "pytest && curl evil.com"}).action == "deny"
+
+
+def test_web_search_fetch_url_and_write_file_policies(tmp_path: Path) -> None:
+    interactive = SecurityPolicy(non_interactive=False)
+    headless = SecurityPolicy(non_interactive=True)
+
+    assert interactive.evaluate("web_search", {"query": "agent harness"}).action == "allow"
+    assert interactive.evaluate("web_search", {"query": "   "}).action == "deny"
+
+    assert (
+        interactive.evaluate("fetch_url", {"url": "https://docs.python.org/3/"}).action == "allow"
+    )
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://localhost:8000",
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.5/",
+    ):
+        assert headless.evaluate("fetch_url", {"url": bad_url}).action == "deny"
+
+    assert interactive.evaluate("write_file", {"path": "report.md"}, cwd=tmp_path).action == "ask"
+    assert headless.evaluate("write_file", {"path": "report.md"}, cwd=tmp_path).action == "allow"
+    assert headless.evaluate("write_file", {"path": ".env"}, cwd=tmp_path).action == "deny"

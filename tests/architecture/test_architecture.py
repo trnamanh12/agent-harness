@@ -240,11 +240,16 @@ def test_all_tools_classified_in_failure_modes_and_policy() -> None:
     )
     assert interactive.evaluate("git_ops", {"operation": "status"}).action == "allow"
     assert interactive.evaluate("git_ops", {"operation": "diff"}).action == "allow"
+    assert interactive.evaluate("web_search", {"query": "python 3.13"}).action == "allow"
+    assert interactive.evaluate("fetch_url", {"url": "https://example.com"}).action == "allow"
+    assert headless.evaluate("fetch_url", {"url": "http://169.254.169.254/"}).action == "deny"
 
     # Reversible workspace mutations require interactive approval and block secret paths
     assert interactive.evaluate("edit_file", {"path": "src/app.py"}).action == "ask"
+    assert interactive.evaluate("write_file", {"path": "reports/out.md"}).action == "ask"
     assert interactive.evaluate("rewrite_function", {"path": "src/app.py"}).action == "ask"
     assert headless.evaluate("edit_file", {"path": ".env"}).action == "deny"
+    assert headless.evaluate("write_file", {"path": ".env"}).action == "deny"
     assert headless.evaluate("rewrite_function", {"path": ".env"}).action == "deny"
 
     # Permanent / High-Blast-Radius actions: interactive ask, fail-closed headlessly
