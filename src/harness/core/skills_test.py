@@ -29,3 +29,12 @@ def test_skill_loader_lazy_and_idempotent(tmp_path: Path) -> None:
 
     # Re-running with matching keywords is idempotent (returns None)
     assert loader.match_and_load("Fix another bug") is None
+
+
+def test_repo_topic_research_skill_matches_research_goals() -> None:
+    loader = SkillLoader(Path("skills"))
+    loaded = loader.match_and_load("Research the latest Python 3.13 free-threading architecture")
+    assert loaded is not None
+    assert "web_search" in loaded
+    assert "fetch_url" in loaded
+    assert "write_file" in loaded
