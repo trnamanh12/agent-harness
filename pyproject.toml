@@ -12,6 +12,7 @@ dependencies = [
     "tree-sitter-python>=0.23",
     "sqlite-vec>=0.1.6",
     "google-genai>=3.9.0",
+    "python-dotenv>=1.2.4",
 ]
 
 [dependency-groups]
