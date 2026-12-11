@@ -1,12 +1,20 @@
 """Unit tests for CLI parser and report command."""
 
+import os
 from pathlib import Path
 
 import pytest
 
-from harness.cli.main import build_llm_client, build_parser, main, resolve_provider
+from harness.cli.main import (
+    build_llm_client,
+    build_parser,
+    load_harness_env,
+    main,
+    resolve_provider,
+)
 from harness.core.gemini_client import GeminiChatClient
-from harness.core.openai_client import OpenAIChatClient
+from harness.core.openai_client import MockLLMClient, OpenAIChatClient
+from harness.core.schemas import LLMResponse
 
 
 def test_cli_parser_and_missing_report_returns_1(tmp_path: Path) -> None:
@@ -79,3 +87,69 @@ def test_cli_provider_routing_and_strict_gemini_api_key(
 
     with pytest.raises(ValueError, match="thinking-level"):
         build_llm_client(model="gpt-4o-mini", provider="openai", thinking_level="low")
+
+
+def test_dotenv_loading_respects_shell_precedence_and_populates_cli_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "GEMINI_API_KEY=from-dotenv",
+                "HARNESS_PROVIDER=gemini",
+                "HARNESS_MODEL=gemini-3-flash-preview",
+                "HARNESS_THINKING_LEVEL=low",
+                "HARNESS_MAX_STEPS=7",
+                "HARNESS_MAX_TOKENS=12345",
+                "HARNESS_NON_INTERACTIVE=true",
+                "HARNESS_LOG=custom.jsonl",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for key in (
+        "GEMINI_API_KEY",
+        "HARNESS_PROVIDER",
+        "HARNESS_MODEL",
+        "HARNESS_THINKING_LEVEL",
+        "HARNESS_MAX_STEPS",
+        "HARNESS_MAX_TOKENS",
+        "HARNESS_NON_INTERACTIVE",
+        "HARNESS_LOG",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Shell env var must take precedence over .env (override=False).
+    monkeypatch.setenv("HARNESS_THINKING_LEVEL", "high")
+    monkeypatch.chdir(tmp_path)
+
+    loaded = load_harness_env()
+    assert loaded is not None and loaded.resolve() == env_file.resolve()
+
+    parsed = build_parser().parse_args(["run", "Check dotenv defaults"])
+    assert parsed.provider == "gemini"
+    assert parsed.model == "gemini-3-flash-preview"
+    assert parsed.thinking_level == "high"
+    assert parsed.max_steps == 7
+    assert parsed.max_tokens == 12345
+    assert parsed.non_interactive is True
+    assert parsed.log == Path("custom.jsonl")
+
+    # End-to-end main() honors --env-file without needing lengthy CLI flags.
+    custom_env = tmp_path / "custom.env"
+    custom_env.write_text("HARNESS_MAX_STEPS=3\nHARNESS_NON_INTERACTIVE=true\n", encoding="utf-8")
+    monkeypatch.delenv("HARNESS_MAX_STEPS", raising=False)
+    monkeypatch.delenv("HARNESS_NON_INTERACTIVE", raising=False)
+    code = main(
+        ["--env-file", str(custom_env), "run", "Say done", "--cwd", str(tmp_path)],
+        llm_client=MockLLMClient([LLMResponse(content="Done.", total_tokens=5)]),
+    )
+    assert code == 0
+
+    # Poison inputs: missing --env-file or invalid HARNESS_MAX_STEPS fail cleanly with exit 1.
+    assert main(["--env-file", str(tmp_path / "missing.env"), "run", "x"]) == 1
+    monkeypatch.setenv("HARNESS_MAX_STEPS", "not-an-int")
+    assert main(["run", "x"]) == 1
