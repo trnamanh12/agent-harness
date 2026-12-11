@@ -16,7 +16,7 @@ from typing import Any
 
 from benchmarks.fixture_repo import build_fixture_repo
 from benchmarks.tasks import BENCHMARK_TASKS, BenchmarkTask
-from harness.cli.main import build_llm_client
+from harness.cli.main import build_llm_client, load_harness_env
 from harness.context.session_context import SessionContextProvider
 from harness.context.session_store import SessionStore
 from harness.core.agent_loop import BoundedAgentLoop
@@ -363,16 +363,28 @@ async def run_benchmark_suite(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for running the golden benchmark suite."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file", type=Path, default=None)
+    known, _ = pre.parse_known_args(list(argv) if argv is not None else None)
+    load_harness_env(known.env_file)
+
+    default_provider = os.environ.get("HARNESS_PROVIDER", "").strip().lower() or "auto"
+    default_model = os.environ.get("HARNESS_MODEL", "").strip() or "gpt-4o-mini"
+    default_thinking = os.environ.get("HARNESS_THINKING_LEVEL", "").strip().lower() or None
+
     parser = argparse.ArgumentParser(description="Run agent-harness benchmark suite")
+    parser.add_argument("--env-file", type=Path, default=None)
     parser.add_argument("--mode", choices=["p1", "p2"], default="p1")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--live", action="store_true")
-    parser.add_argument("--model", default="gpt-4o-mini")
-    parser.add_argument("--provider", choices=["auto", "openai", "gemini"], default="auto")
+    parser.add_argument("--model", default=default_model)
+    parser.add_argument(
+        "--provider", choices=["auto", "openai", "gemini"], default=default_provider
+    )
     parser.add_argument(
         "--thinking-level",
         choices=["low", "medium", "high"],
-        default=None,
+        default=default_thinking,
         help="Gemini thinking depth (low, medium, high)",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)

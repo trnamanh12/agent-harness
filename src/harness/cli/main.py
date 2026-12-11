@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from dotenv import find_dotenv, load_dotenv
+
 from harness.cli.kpi import compute_kpi_report, format_kpi_report
 from harness.context.session_context import SessionContextProvider
 from harness.context.session_store import SessionStore
@@ -182,26 +184,102 @@ async def run_agent_session(
         store.close()
 
 
+def load_harness_env(env_file: Path | None = None) -> Path | None:
+    """Load .env variables without overriding already-exported shell environment vars."""
+    if env_file is not None:
+        if not env_file.is_file():
+            raise FileNotFoundError(f".env file not found: {env_file}")
+        load_dotenv(dotenv_path=env_file, override=False)
+        return env_file
+    found = find_dotenv(usecwd=True)
+    if found:
+        path = Path(found)
+        load_dotenv(dotenv_path=path, override=False)
+        return path
+    return None
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got '{raw}'.") from exc
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false/1/0), got '{raw}'.")
+
+
+def _env_choice(name: str, choices: tuple[str, ...], default: str | None) -> str | None:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in choices:
+        raise ValueError(f"{name} must be one of {choices}, got '{raw}'.")
+    return raw
+
+
+def _extract_env_file_arg(argv: Sequence[str] | None) -> Path | None:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file", type=Path, default=None)
+    known, _ = pre.parse_known_args(list(argv) if argv is not None else None)
+    return known.env_file
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser."""
+    """Build the CLI argument parser using .env / environment defaults."""
+    default_provider = _env_choice("HARNESS_PROVIDER", ("auto", "openai", "gemini"), "auto")
+    default_model = os.environ.get("HARNESS_MODEL", "").strip() or "gpt-4o-mini"
+    default_thinking = _env_choice("HARNESS_THINKING_LEVEL", ("low", "medium", "high"), None)
+    default_steps = _env_int("HARNESS_MAX_STEPS", 15)
+    default_tokens = _env_int("HARNESS_MAX_TOKENS", 100_000)
+    default_non_interactive = _env_bool("HARNESS_NON_INTERACTIVE", False)
+    default_config = Path(os.environ.get("HARNESS_CONFIG", "").strip() or "harness.config.json")
+    default_log = Path(os.environ.get("HARNESS_LOG", "").strip() or "logs/run.jsonl")
+
     parser = argparse.ArgumentParser(prog="harness", description="Core Agent Harness CLI")
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional path to a .env file (auto-discovers .env by default)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Execute an agent goal")
     run_p.add_argument("goal", nargs="?", default=None, help="Goal description for the agent")
-    run_p.add_argument("--non-interactive", action="store_true", help="Disable approval prompts")
+    run_p.add_argument(
+        "--non-interactive",
+        action="store_true",
+        default=default_non_interactive,
+        help="Disable approval prompts (or set HARNESS_NON_INTERACTIVE=true)",
+    )
     run_p.add_argument("--cwd", type=Path, default=Path.cwd(), help="Target workspace directory")
-    run_p.add_argument("--max-steps", type=int, default=15)
-    run_p.add_argument("--max-tokens", type=int, default=100_000)
-    run_p.add_argument("--config", type=Path, default=Path("harness.config.json"))
-    run_p.add_argument("--log", type=Path, default=Path("logs/run.jsonl"))
-    run_p.add_argument("--model", default="gpt-4o-mini")
-    run_p.add_argument("--provider", choices=["auto", "openai", "gemini"], default="auto")
+    run_p.add_argument("--max-steps", type=int, default=default_steps)
+    run_p.add_argument("--max-tokens", type=int, default=default_tokens)
+    run_p.add_argument("--config", type=Path, default=default_config)
+    run_p.add_argument("--log", type=Path, default=default_log)
+    run_p.add_argument("--model", default=default_model)
+    run_p.add_argument(
+        "--provider",
+        choices=["auto", "openai", "gemini"],
+        default=default_provider,
+    )
     run_p.add_argument("--base-url", default=None)
     run_p.add_argument(
         "--thinking-level",
         choices=["low", "medium", "high"],
-        default=None,
+        default=default_thinking,
         help="Gemini thinking depth (low, medium, high)",
     )
     run_p.add_argument("--resume", dest="resume_session_id", default=None, help="Resume session ID")
@@ -209,13 +287,18 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--session-db", type=Path, default=None, help="SQLite session DB path")
 
     rep_p = sub.add_parser("report", help="Print KPI report from JSONL telemetry log")
-    rep_p.add_argument("--log", type=Path, default=Path("logs/run.jsonl"))
+    rep_p.add_argument("--log", type=Path, default=default_log)
     return parser
 
 
 def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = None) -> int:
     """CLI entrypoint returning OS exit code (0 on success, 1 on failure)."""
-    parser = build_parser()
+    try:
+        load_harness_env(_extract_env_file_arg(argv))
+        parser = build_parser()
+    except (FileNotFoundError, ValueError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "report":
