@@ -2,6 +2,7 @@
 
 import httpx
 import pytest
+from google.genai import errors as genai_errors
 
 from harness.resilience.retry import retry_with_jitter
 
@@ -42,3 +43,31 @@ async def test_retry_fails_fast_on_non_transient_400_and_401() -> None:
         with pytest.raises(httpx.HTTPStatusError):
             await retry_with_jitter(bad_call, max_attempts=3)
         assert attempts == 1
+
+
+async def test_retry_handles_gemini_api_errors_by_status_code() -> None:
+    attempts = 0
+
+    async def noop_sleep(_: float) -> None:
+        return None
+
+    async def transient_gemini() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise genai_errors.APIError(429, {"error": {"message": "rate limit"}})
+        return "ok"
+
+    assert await retry_with_jitter(transient_gemini, max_attempts=3, sleep_fn=noop_sleep) == "ok"
+    assert attempts == 2
+
+    bad_attempts = 0
+
+    async def bad_gemini() -> str:
+        nonlocal bad_attempts
+        bad_attempts += 1
+        raise genai_errors.APIError(400, {"error": {"message": "invalid arg"}})
+
+    with pytest.raises(genai_errors.APIError):
+        await retry_with_jitter(bad_gemini, max_attempts=3, sleep_fn=noop_sleep)
+    assert bad_attempts == 1
