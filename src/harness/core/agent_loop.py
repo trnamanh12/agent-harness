@@ -69,9 +69,15 @@ class BoundedAgentLoop:
                 resumed_steps = int(rstate.get("steps_used") or 0)
                 resumed_tokens = int(rstate.get("total_tokens") or 0)
 
+        session_id = getattr(self.context, "session_id", None)
         self.sink.emit(
             "run_started",
-            {"goal": goal, "cwd": str(cwd) if cwd else None, "resumed": is_resumed},
+            {
+                "session_id": session_id,
+                "goal": goal,
+                "cwd": str(cwd) if cwd else None,
+                "resumed": is_resumed,
+            },
         )
         if not is_resumed:
             if self.skill_loader is not None:
@@ -125,6 +131,9 @@ class BoundedAgentLoop:
                     "llm_turn",
                     {
                         "step": steps_used,
+                        "content": response.content,
+                        "prompt_tokens": response.prompt_tokens,
+                        "completion_tokens": response.completion_tokens,
                         "tokens": turn_tokens,
                         "total_tokens": total_tokens,
                         "tool_calls": len(response.tool_calls),
@@ -182,7 +191,7 @@ class BoundedAgentLoop:
                     )
 
                 observations = await asyncio.gather(
-                    *(self._execute_one(tc, cwd=cwd) for tc in response.tool_calls)
+                    *(self._execute_one(tc, cwd=cwd, step=steps_used) for tc in response.tool_calls)
                 )
                 tool_messages: list[dict[str, Any]] = []
                 for tc, obs in zip(response.tool_calls, observations, strict=True):
@@ -250,8 +259,18 @@ class BoundedAgentLoop:
                 )
             )
 
-    async def _execute_one(self, tc: ToolCall, *, cwd: Path | None) -> ToolObservation:
-        self.sink.emit("tool_call", {"tool_call_id": tc.id, "name": tc.name})
+    async def _execute_one(
+        self, tc: ToolCall, *, cwd: Path | None, step: int | None = None
+    ) -> ToolObservation:
+        self.sink.emit(
+            "tool_call",
+            {
+                "step": step,
+                "tool_call_id": tc.id,
+                "name": tc.name,
+                "arguments": tc.arguments,
+            },
+        )
         if tc.parse_error:
             obs = ToolObservation(
                 tool_call_id=tc.id,
@@ -262,7 +281,15 @@ class BoundedAgentLoop:
             )
             self.sink.emit(
                 "tool_result",
-                {"tool_call_id": tc.id, "name": tc.name, "ok": False, "duration_ms": 0.0},
+                {
+                    "step": step,
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "ok": False,
+                    "output": obs.output,
+                    "error": obs.error,
+                    "duration_ms": 0.0,
+                },
             )
             return obs
 
@@ -286,9 +313,12 @@ class BoundedAgentLoop:
         self.sink.emit(
             "tool_result",
             {
+                "step": step,
                 "tool_call_id": tc.id,
                 "name": tc.name,
                 "ok": obs.ok,
+                "output": obs.output,
+                "error": obs.error,
                 "duration_ms": obs.duration_ms,
             },
         )

@@ -188,7 +188,9 @@ class SessionContextProvider:
             tool_outputs=list(step_record.get("tool_observations") or []),
             prompt_tokens=int(step_record.get("prompt_tokens") or 0),
             completion_tokens=int(step_record.get("completion_tokens") or 0),
+            turn_tokens=int(step_record.get("turn_tokens") or 0),
             total_tokens=int(step_record.get("total_tokens") or 0),
+            duration_ms=float(step_record.get("duration_ms") or 0.0),
             status=str(step_record.get("status") or "in_progress"),
         )
         self._step_pending_messages.clear()
