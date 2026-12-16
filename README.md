@@ -13,7 +13,7 @@ Instead of relying on prompt instructions alone to keep an autonomous coding age
 - **Crash-Resilient Tooling:** File edits use `atomic_write_text` (`tempfile` + `os.fsync` + `os.replace`), fall back to AST-validated `rewrite_function` when line-based edits drift, automatically run `ruff format` and `ruff check` on `.py` edits, and isolate shell commands in dedicated process groups (`SIGKILL` on timeout so no orphan child processes survive).
 - **Hybrid Codebase Intelligence:** Uses `tree-sitter` to build a structural `repo_map` and symbol index in `.agent/index.db`, pairing `sqlite-vec` vector similarity with `ripgrep`/BM25 keyword search via Reciprocal Rank Fusion (`search_code`).
 - **Multi-Provider LLM Support:** Ships with native `OpenAIChatClient` (including custom `--base-url` endpoints) and `GeminiChatClient` (with `--thinking-level` support and `thought_signature` round-tripping across turns and `--resume`), both backed by jittered exponential retry on transient errors.
-- **Observable & Benchmarked:** Every run emits `fsync`-flushed JSONL telemetry (`logs/run.jsonl`) summarized by `harness report`, and the repository includes architecture tests, adversarial security/resilience suites, end-to-end tests, and a reproducible benchmark suite.
+- **Observable & Benchmarked:** Every run emits `fsync`-flushed JSONL telemetry (`logs/run.jsonl`) summarized by `harness report`, and auto-exports a secret-redacted Markdown Run Artifact (`logs/transcripts/<session_id>.md`) from SQLite checkpoints (re-renderable anytime via `harness transcript`). The repository also includes architecture tests, adversarial security/resilience suites, end-to-end tests, and a reproducible benchmark suite.
 
 ---
 
@@ -65,6 +65,10 @@ uv run harness run --resume <session-id>
 
 # View operational KPIs from telemetry logs
 uv run harness report --log logs/run.jsonl
+
+# Re-render a Markdown transcript from SessionStore checkpoints or JSONL event history
+uv run harness transcript --session-id <session-id>
+uv run harness transcript --log logs/run.jsonl --stdout
 ```
 
 ---
@@ -100,12 +104,12 @@ uv run harness report --log logs/run.jsonl
 | :--- | :--- |
 | `src/harness/contracts/` | Pure stdlib-only `Protocol` interfaces (`agent.py`, `context.py`, `runtime.py`, `telemetry.py`). |
 | `src/harness/core/` | `BoundedAgentLoop`, `OpenAIChatClient`, `GeminiChatClient`, Pydantic schemas, `SkillLoader`, and JSONL telemetry. |
-| `src/harness/context/` | SQLite `SessionStore`, `SessionContextProvider`, `TokenBudgetGuard`, two-tier prompt-cache-safe `Compactor`, and `repo_memory`. |
+| `src/harness/context/` | SQLite `SessionStore`, `SessionContextProvider`, `TokenBudgetGuard`, two-tier prompt-cache-safe `Compactor`, `repo_memory`, and Markdown `transcript` projection. |
 | `src/harness/hooks/` | `SecurityPolicy` (allow/ask/deny rules, secret-path & SSRF checks) and `HookedToolExecutor` pipeline. |
 | `src/harness/indexing/` | `tree-sitter` Python AST parser, `RepoMapIndex`, and `HybridCodeSearch` (`sqlite-vec` + `ripgrep`/BM25 + RRF). |
 | `src/harness/resilience/` | `TieredEditExecutor` (`rewrite_function` fallback), `ProcessGroupRunner`, and `retry_with_jitter`. |
 | `src/harness/tools/` | MCP stdio server (`mcp_server.py`), `mcp_client.py`, and `DynamicToolRegistry` with on-demand `search_tools`. |
-| `src/harness/cli/` | `harness` CLI entrypoint (`run`, `report`) and KPI report computation. |
+| `src/harness/cli/` | `harness` CLI entrypoint (`run`, `report`, `transcript`) and KPI report computation. |
 
 Unit tests are colocated directly alongside the modules they verify (`*_test.py`).
 
@@ -172,6 +176,8 @@ All `harness run` options can be defaulted via environment variables (or `.env`)
 | `--session-id` | — | Auto-generated | Explicit session ID for SQLite persistence. |
 | `--resume` | — | `None` | Resume a previous session by ID from `.agent/sessions.db`. |
 | `--session-db` | — | `<cwd>/.agent/sessions.db` | Custom path for the SQLite session database. |
+| `--auto-transcript` / `--no-auto-transcript` | `HARNESS_AUTO_TRANSCRIPT` | `true` | Auto-export Markdown transcript artifact after each run (including `error`, `max_steps_exceeded`, and `--resume`). |
+| `--transcript-dir` | `HARNESS_TRANSCRIPT_DIR` | `<cwd>/logs/transcripts` | Directory for exported Markdown transcript artifacts. |
 | `--env-file` | — | Auto-discovered `.env` | Explicit `.env` file path (top-level flag before `run`/`report`). |
 
 ### Skills
