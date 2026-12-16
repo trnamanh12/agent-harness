@@ -15,6 +15,13 @@ from dotenv import find_dotenv, load_dotenv
 from harness.cli.kpi import compute_kpi_report, format_kpi_report
 from harness.context.session_context import SessionContextProvider
 from harness.context.session_store import SessionStore
+from harness.context.transcript import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+    load_trajectory_from_jsonl,
+    project_session_transcript,
+    render_transcript_markdown,
+    write_transcript_artifact,
+)
 from harness.core.agent_loop import BoundedAgentLoop
 from harness.core.gemini_client import GeminiChatClient, ThinkingLevelOption
 from harness.core.openai_client import LLMClient, OpenAIChatClient
@@ -114,6 +121,8 @@ async def run_agent_session(
     resume_session_id: str | None = None,
     session_id: str | None = None,
     session_db_path: Path | None = None,
+    auto_transcript: bool = True,
+    transcript_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Wire runtime adapters, connect MCP registry, and execute BoundedAgentLoop."""
     cfg = _load_config(config_path)
@@ -176,10 +185,22 @@ async def run_agent_session(
                     skill_loader=SkillLoader(skills_dir),
                 )
                 outcome = await loop.run(effective_goal, cwd=effective_cwd)
-                store.mark_status(context_provider.session_id, str(outcome.get("status", "error")))
+                store.mark_status(
+                    context_provider.session_id,
+                    str(outcome.get("status", "error")),
+                    final_message=str(outcome.get("final_message") or ""),
+                    error=str(outcome.get("error") or ""),
+                )
                 return outcome
+        except Exception as exc:
+            store.mark_status(context_provider.session_id, "error", error=str(exc))
+            raise
         finally:
             sink.close()
+            if auto_transcript:
+                out_dir = transcript_dir or (effective_cwd / "logs" / "transcripts")
+                md = project_session_transcript(store, context_provider.session_id)
+                write_transcript_artifact(md, out_dir / f"{context_provider.session_id}.md")
     finally:
         store.close()
 
@@ -246,6 +267,9 @@ def build_parser() -> argparse.ArgumentParser:
     default_non_interactive = _env_bool("HARNESS_NON_INTERACTIVE", False)
     default_config = Path(os.environ.get("HARNESS_CONFIG", "").strip() or "harness.config.json")
     default_log = Path(os.environ.get("HARNESS_LOG", "").strip() or "logs/run.jsonl")
+    default_auto_transcript = _env_bool("HARNESS_AUTO_TRANSCRIPT", True)
+    raw_transcript_dir = os.environ.get("HARNESS_TRANSCRIPT_DIR", "").strip()
+    default_transcript_dir = Path(raw_transcript_dir) if raw_transcript_dir else None
 
     parser = argparse.ArgumentParser(prog="harness", description="Core Agent Harness CLI")
     parser.add_argument(
@@ -285,9 +309,45 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--resume", dest="resume_session_id", default=None, help="Resume session ID")
     run_p.add_argument("--session-id", default=None, help="Explicit session ID for persistence")
     run_p.add_argument("--session-db", type=Path, default=None, help="SQLite session DB path")
+    run_p.add_argument(
+        "--auto-transcript",
+        action=argparse.BooleanOptionalAction,
+        default=default_auto_transcript,
+        help="Auto-export Markdown transcript artifact after run (HARNESS_AUTO_TRANSCRIPT)",
+    )
+    run_p.add_argument(
+        "--transcript-dir",
+        type=Path,
+        default=default_transcript_dir,
+        help="Directory for Markdown transcript artifacts (default: <cwd>/logs/transcripts)",
+    )
 
     rep_p = sub.add_parser("report", help="Print KPI report from JSONL telemetry log")
     rep_p.add_argument("--log", type=Path, default=default_log)
+
+    tr_p = sub.add_parser(
+        "transcript",
+        help="Render a Markdown transcript from SessionStore checkpoints or JSONL event history",
+    )
+    tr_p.add_argument("--session-id", default=None, help="Session ID in SessionStore")
+    tr_p.add_argument("--session-db", type=Path, default=None, help="SQLite session DB path")
+    tr_p.add_argument("--cwd", type=Path, default=Path.cwd(), help="Target workspace directory")
+    tr_p.add_argument("--log", type=Path, default=default_log, help="JSONL event history path")
+    tr_p.add_argument("--run-id", default=None, help="Run ID to select from JSONL event history")
+    tr_p.add_argument("--out", "-o", type=Path, default=None, help="Explicit output Markdown path")
+    tr_p.add_argument(
+        "--transcript-dir",
+        type=Path,
+        default=default_transcript_dir,
+        help="Directory for rendered transcript (default: <cwd>/logs/transcripts)",
+    )
+    tr_p.add_argument("--stdout", action="store_true", help="Print rendered Markdown to stdout")
+    tr_p.add_argument(
+        "--max-output-chars",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_CHARS,
+        help="Maximum characters per tool argument/output block",
+    )
     return parser
 
 
@@ -310,6 +370,9 @@ def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = No
         sys.stdout.write(format_kpi_report(report) + "\n")
         return 0
 
+    if args.command == "transcript":
+        return _handle_transcript_command(args)
+
     try:
         outcome = asyncio.run(
             run_agent_session(
@@ -328,6 +391,8 @@ def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = No
                 resume_session_id=args.resume_session_id,
                 session_id=args.session_id,
                 session_db_path=args.session_db,
+                auto_transcript=args.auto_transcript,
+                transcript_dir=args.transcript_dir,
             )
         )
     except Exception as exc:
@@ -343,6 +408,40 @@ def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = No
         f"Run ended with status={outcome.get('status')}: {outcome.get('error') or ''}\n"
     )
     return 1
+
+
+def _handle_transcript_command(args: argparse.Namespace) -> int:
+    """Render a Markdown transcript from SessionStore or JSONL Event History."""
+    try:
+        if args.session_id:
+            db_path = args.session_db or (args.cwd.resolve() / ".agent" / "sessions.db")
+            if not db_path.is_file():
+                raise FileNotFoundError(f"Session database not found: {db_path}")
+            store = SessionStore(db_path)
+            try:
+                trajectory = store.load_trajectory(args.session_id)
+            finally:
+                store.close()
+        else:
+            trajectory = load_trajectory_from_jsonl(args.log, run_id=args.run_id)
+
+        markdown = render_transcript_markdown(
+            trajectory,
+            max_output_chars=args.max_output_chars,
+        )
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+
+    if args.stdout:
+        sys.stdout.write(markdown)
+        return 0
+
+    target_dir = args.transcript_dir or (args.cwd.resolve() / "logs" / "transcripts")
+    out_path = args.out or (target_dir / f"{trajectory.session_id}.md")
+    written = write_transcript_artifact(markdown, out_path)
+    sys.stdout.write(f"{written}\n")
+    return 0
 
 
 if __name__ == "__main__":
