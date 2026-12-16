@@ -227,7 +227,7 @@ class GeminiChatClient:
         self,
         *,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         thinking_level: ThinkingLevelOption | None = None,
         timeout: float = 60.0,
         client: Any | None = None,
