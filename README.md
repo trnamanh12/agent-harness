@@ -60,8 +60,13 @@ uv run harness run "Add unit tests for token_budget.py" \
 # Run unattended in CI/automation (strictly enforces command_allowlist)
 uv run harness run "Run pytest and summarize any failures" --non-interactive
 
-# Resume an interrupted or previous session
+# Start an interactive multi-turn conversational REPL
+uv run harness chat
+
+# Resume an interrupted session, continue with a new prompt, or fork a branch
 uv run harness run --resume <session-id>
+uv run harness run --resume <session-id> "Now add unit tests for the fix"
+uv run harness chat --resume <session-id> --fork
 
 # View operational KPIs from telemetry logs
 uv run harness report --log logs/run.jsonl
@@ -109,7 +114,7 @@ uv run harness transcript --log logs/run.jsonl --stdout
 | `src/harness/indexing/` | `tree-sitter` Python AST parser, `RepoMapIndex`, and `HybridCodeSearch` (`sqlite-vec` + `ripgrep`/BM25 + RRF). |
 | `src/harness/resilience/` | `TieredEditExecutor` (`rewrite_function` fallback), `ProcessGroupRunner`, and `retry_with_jitter`. |
 | `src/harness/tools/` | MCP stdio server (`mcp_server.py`), `mcp_client.py`, and `DynamicToolRegistry` with on-demand `search_tools`. |
-| `src/harness/cli/` | `harness` CLI entrypoint (`run`, `report`, `transcript`) and KPI report computation. |
+| `src/harness/cli/` | `harness` CLI entrypoint (`run`, `chat`, `report`, `transcript`), `ReplInputCoordinator`, and KPI report computation. |
 
 Unit tests are colocated directly alongside the modules they verify (`*_test.py`).
 
@@ -174,11 +179,14 @@ All `harness run` options can be defaulted via environment variables (or `.env`)
 | `--log` | `HARNESS_LOG` | `logs/run.jsonl` | Path to JSONL telemetry output. |
 | `--cwd` | — | Current directory | Target workspace root for tools and `.agent/` state. |
 | `--session-id` | — | Auto-generated | Explicit session ID for SQLite persistence. |
-| `--resume` | — | `None` | Resume a previous session by ID from `.agent/sessions.db`. |
+| `--resume` | — | `None` | Resume a previous session by ID from `.agent/sessions.db` (append a new turn when given a prompt). |
+| `--fork` | — | `false` | Fork the `--resume` session into a new branch before continuing or chatting. |
 | `--session-db` | — | `<cwd>/.agent/sessions.db` | Custom path for the SQLite session database. |
 | `--auto-transcript` / `--no-auto-transcript` | `HARNESS_AUTO_TRANSCRIPT` | `true` | Auto-export Markdown transcript artifact after each run (including `error`, `max_steps_exceeded`, and `--resume`). |
 | `--transcript-dir` | `HARNESS_TRANSCRIPT_DIR` | `<cwd>/logs/transcripts` | Directory for exported Markdown transcript artifacts. |
-| `--env-file` | — | Auto-discovered `.env` | Explicit `.env` file path (top-level flag before `run`/`report`). |
+| `--env-file` | — | Auto-discovered `.env` | Explicit `.env` file path (top-level flag before `run`/`chat`/`report`). |
+
+Inside `harness chat`, use `/help`, `/status`, `/fork [new_id]`, `/steer <message>`, and `/exit` (or `/quit`).
 
 ### Skills
 
