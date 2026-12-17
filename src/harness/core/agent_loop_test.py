@@ -188,3 +188,90 @@ async def test_loop_preserves_extra_content_on_assistant_tool_calls(tmp_path: Pa
         assert assistant_msgs[0]["tool_calls"][0]["extra_content"] == meta
     finally:
         sink.close()
+
+
+async def test_run_turn_uses_per_turn_max_steps_and_streams_events(tmp_path: Path) -> None:
+    responses = [
+        LLMResponse(tool_calls=[ToolCall(id="c1", name="ping", arguments={})], total_tokens=10),
+        LLMResponse(content="Turn 1 done", total_tokens=10),
+        LLMResponse(tool_calls=[ToolCall(id="c2", name="ping", arguments={})], total_tokens=10),
+        LLMResponse(content="Turn 2 done", total_tokens=10),
+    ]
+    streamed: list[dict[str, Any]] = []
+    sink = JsonlEventSink(tmp_path / "run.jsonl")
+    try:
+        loop = BoundedAgentLoop(
+            llm=MockLLMClient(responses),
+            tools=StubToolExecutor(),
+            sink=sink,
+            config=LoopConfig(max_steps=2, max_tokens=1000),
+            event_listener=streamed.append,
+        )
+        out1 = await loop.run_turn("first question")
+        out2 = await loop.run_turn("second question")
+
+        assert out1["status"] == "completed"
+        assert out1["turn"] == 1
+        assert out1["turn_steps"] == 2
+        assert out1["steps_used"] == 2
+
+        assert out2["status"] == "completed"
+        assert out2["turn"] == 2
+        assert out2["turn_steps"] == 2
+        assert out2["steps_used"] == 4
+
+        event_types = [e["event_type"] for e in streamed]
+        assert event_types.count("turn_started") == 2
+        assert event_types.count("turn_idle") == 2
+        assert "tool_call" in event_types
+        assert "tool_result" in event_types
+    finally:
+        sink.close()
+
+
+async def test_follow_up_queue_and_mid_turn_steering(tmp_path: Path) -> None:
+    class SteeringAwareTools(StubToolExecutor):
+        def __init__(self, loop_ref: list[BoundedAgentLoop]) -> None:
+            super().__init__()
+            self.loop_ref = loop_ref
+
+        async def execute(
+            self, name: str, arguments: dict[str, Any], *, cwd: Path | None = None
+        ) -> ToolObservation:
+            obs = await super().execute(name, arguments, cwd=cwd)
+            if name == "ping" and self.loop_ref:
+                self.loop_ref[0].enqueue_steering("Focus on edge cases")
+            return obs
+
+    llm = MockLLMClient(
+        [
+            LLMResponse(tool_calls=[ToolCall(id="c1", name="ping", arguments={})], total_tokens=10),
+            LLMResponse(content="Turn 1 steered", total_tokens=10),
+            LLMResponse(content="Follow-up answered", total_tokens=10),
+        ]
+    )
+    loop_holder: list[BoundedAgentLoop] = []
+    streamed: list[dict[str, Any]] = []
+    sink = JsonlEventSink(tmp_path / "run.jsonl")
+    try:
+        loop = BoundedAgentLoop(
+            llm=llm,
+            tools=SteeringAwareTools(loop_holder),
+            sink=sink,
+            event_listener=streamed.append,
+        )
+        loop_holder.append(loop)
+        loop.enqueue_follow_up("follow up task")
+        outcomes = await loop.run_conversation("initial task")
+
+        assert len(outcomes) == 2
+        assert outcomes[0]["final_message"] == "Turn 1 steered"
+        assert outcomes[1]["final_message"] == "Follow-up answered"
+
+        second_call_msgs = llm.recorded_calls[1]["messages"]
+        assert any(
+            m["role"] == "user" and m["content"] == "Focus on edge cases" for m in second_call_msgs
+        )
+        assert any(e["event_type"] == "steering_injected" for e in streamed)
+    finally:
+        sink.close()
