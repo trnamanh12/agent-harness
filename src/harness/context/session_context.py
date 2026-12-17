@@ -24,6 +24,7 @@ class SessionContextProvider:
         repo_memory: RepoMemoryResult | None = None,
         resumed_steps: int = 0,
         resumed_tokens: int = 0,
+        resumed_turns: int = 0,
         history_messages: list[dict[str, Any]] | None = None,
         max_messages: int = 200,
         budget_guard: TokenBudgetGuard | None = None,
@@ -40,6 +41,7 @@ class SessionContextProvider:
         )
         self._resumed_steps = resumed_steps
         self._resumed_tokens = resumed_tokens
+        self._turn_count = resumed_turns
         self._max_messages = max_messages
         self._recorded_tokens = resumed_tokens
         self.budget_guard = budget_guard or TokenBudgetGuard()
@@ -95,8 +97,11 @@ class SessionContextProvider:
         repo_memory = loader.load(Path(snap.cwd))
         history: list[dict[str, Any]] = []
         if snap.steps_used > 0:
-            history.append({"role": "user", "content": snap.goal})
-            history.extend(snap.messages)
+            if snap.messages and snap.messages[0].get("role") == "user":
+                history.extend(snap.messages)
+            else:
+                history.append({"role": "user", "content": snap.goal})
+                history.extend(snap.messages)
         provider = cls(
             store=store,
             session_id=snap.session_id,
@@ -104,14 +109,43 @@ class SessionContextProvider:
             repo_memory=repo_memory,
             resumed_steps=snap.steps_used,
             resumed_tokens=snap.total_tokens,
+            resumed_turns=snap.turn_count,
             history_messages=history,
         )
         return provider, snap
 
+    @classmethod
+    def fork(
+        cls,
+        *,
+        store: SessionStore,
+        source_session_id: str,
+        system_prompt: str,
+        new_session_id: str | None = None,
+        up_to_step: int | None = None,
+        memory_loader: RepoMemoryLoader | None = None,
+    ) -> tuple[SessionContextProvider, SessionSnapshot]:
+        """Fork an existing session into a new branch and resume it."""
+        fork_id = store.fork_session(
+            source_session_id,
+            new_session_id=new_session_id,
+            up_to_step=up_to_step,
+        )
+        return cls.resume(
+            store=store,
+            session_id=fork_id,
+            system_prompt=system_prompt,
+            memory_loader=memory_loader,
+        )
+
     def resumed_state(self) -> dict[str, int] | None:
-        """Return restored step/token counters if resuming after >= 1 completed step."""
+        """Return restored step/token/turn counters if resuming after >= 1 completed step."""
         if self._resumed_steps > 0:
-            return {"steps_used": self._resumed_steps, "total_tokens": self._resumed_tokens}
+            return {
+                "steps_used": self._resumed_steps,
+                "total_tokens": self._resumed_tokens,
+                "turn_count": self._turn_count,
+            }
         return None
 
     def add_message(self, message: dict[str, Any]) -> None:
@@ -143,8 +177,7 @@ class SessionContextProvider:
         return max(1, total_chars // 4) if msgs else 0
 
     async def before_llm_call(self, state: dict[str, Any]) -> None:
-        """Reset per-step buffer, measure tokens, and trigger compaction at 70% budget."""
-        self._step_pending_messages.clear()
+        """Measure tokens and trigger compaction at 70% budget."""
         tool_schemas = state.get("tool_schemas")
         limit = self._context_token_limit or int(state.get("max_tokens") or 100_000)
         breakdown = self.budget_guard.measure(
@@ -178,11 +211,17 @@ class SessionContextProvider:
 
     async def after_step(self, step_record: dict[str, Any]) -> None:
         """Persist completed step messages, tool calls, outputs, and tokens to SQLite WAL."""
-        step_messages: list[dict[str, Any]] = [dict(step_record["assistant_message"])]
-        step_messages.extend(dict(m) for m in step_record.get("tool_messages") or [])
+        if self._step_pending_messages:
+            step_messages = [dict(m) for m in self._step_pending_messages]
+        else:
+            step_messages = [dict(step_record["assistant_message"])]
+            step_messages.extend(dict(m) for m in step_record.get("tool_messages") or [])
+        turn_num = int(step_record.get("turn") or max(1, self._turn_count))
+        self._turn_count = max(self._turn_count, turn_num)
         self.store.record_step(
             session_id=self.session_id,
             step_num=int(step_record["step"]),
+            turn_num=turn_num,
             messages=step_messages,
             tool_calls=list(step_record.get("tool_calls") or []),
             tool_outputs=list(step_record.get("tool_observations") or []),

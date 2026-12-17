@@ -121,17 +121,46 @@ def _build_three_line_stub(
 
 def _deterministic_summary(older_steps: list[list[dict[str, Any]]]) -> str:
     bullets: list[str] = []
+    turn_num = 1
     for step_idx, step in enumerate(older_steps, 1):
+        if len(step) == 1 and step[0].get("role") == "user":
+            turn_num += 1
+            text = str(step[0].get("content") or "").strip().replace("\n", " ")
+            bullets.append(f"- Turn {turn_num} User: {text[:100]}")
+            continue
         tools_used = [str(m.get("name") or "tool") for m in step if m.get("role") == "tool"]
         if tools_used:
-            bullets.append(f"- Step {step_idx}: tools={','.join(tools_used)}")
+            bullets.append(f"- Turn {turn_num} Step {step_idx}: tools={','.join(tools_used)}")
         else:
             text = next(
                 (str(m.get("content") or "").strip() for m in step if m.get("content")),
                 "",
             )
-            bullets.append(f"- Step {step_idx}: {text[:80]}")
+            bullets.append(f"- Turn {turn_num} Step {step_idx}: {text[:80]}")
     return "\n".join(bullets[:20])
+
+
+def _split_at_latest_user_turn(
+    older_steps: list[list[dict[str, Any]]],
+    recent_steps: list[list[dict[str, Any]]],
+) -> tuple[list[list[dict[str, Any]]], dict[str, Any] | None]:
+    """Preserve the current active turn's user prompt if it fell into older_steps."""
+    has_recent_user = any(msg.get("role") == "user" for step in recent_steps for msg in step)
+    if has_recent_user:
+        return older_steps, None
+
+    last_user_idx: int | None = None
+    for idx, step in enumerate(older_steps):
+        if any(msg.get("role") == "user" for msg in step):
+            last_user_idx = idx
+    if last_user_idx is None:
+        return older_steps, None
+
+    latest_user_msg = next(
+        dict(msg) for msg in older_steps[last_user_idx] if msg.get("role") == "user"
+    )
+    steps_to_summarize = [step for idx, step in enumerate(older_steps) if idx != last_user_idx]
+    return steps_to_summarize, latest_user_msg
 
 
 class ContextCompactor:
@@ -218,20 +247,25 @@ class ContextCompactor:
                 after_tokens=after_t1,
             )
 
-        # Tier 2: Summarize older turns while pinning original goal and last 4 steps
-        older_flat = [m for s in compacted_older for m in s]
+        # Tier 2: Summarize older turns, preserving goal, active turn prompt, and last N steps
+        steps_to_summarize, active_turn_user = _split_at_latest_user_turn(
+            compacted_older, recent_steps
+        )
+        older_flat = [m for s in steps_to_summarize for m in s]
         summary_text = (
             await self.summarizer(older_flat)
             if self.summarizer is not None
-            else _deterministic_summary(compacted_older)
+            else _deterministic_summary(steps_to_summarize)
         )
         summary_msg = {
             "role": "assistant",
             "content": f"[Compacted History Summary]\n{summary_text.strip()}",
         }
+        preserved_turn = [active_turn_user] if active_turn_user is not None else []
         tier2_history = [
             *pinned_head,
             summary_msg,
+            *preserved_turn,
             *(m for s in recent_steps for m in s),
         ]
         after_t2 = self.budget_guard.measure(

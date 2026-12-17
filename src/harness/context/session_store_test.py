@@ -108,3 +108,38 @@ def test_session_store_raises_on_missing_session_or_bad_input(tmp_path: Path) ->
             store.create_session(goal="   ", cwd=tmp_path)
     finally:
         store.close()
+
+
+def test_session_store_fork_session_copies_steps_and_metadata(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions.db")
+    try:
+        src = store.create_session(goal="Main branch", cwd=tmp_path, session_id="src_1")
+        for idx in (1, 2, 3):
+            store.record_step(
+                session_id=src,
+                step_num=idx,
+                turn_num=1 if idx <= 2 else 2,
+                messages=[{"role": "assistant", "content": f"step {idx}"}],
+                tool_calls=[],
+                tool_outputs=[],
+                prompt_tokens=10,
+                completion_tokens=5,
+                total_tokens=idx * 15,
+                status="idle",
+            )
+
+        fork_id = store.fork_session(src, new_session_id="branch_a", up_to_step=2)
+        fork_snap = store.load_session(fork_id)
+        assert fork_snap.session_id == "branch_a"
+        assert fork_snap.parent_session_id == "src_1"
+        assert fork_snap.forked_from_step == 2
+        assert fork_snap.steps_used == 2
+        assert fork_snap.total_tokens == 30
+        assert fork_snap.turn_count == 1
+        assert len(fork_snap.messages) == 2
+
+        src_snap = store.load_session(src)
+        assert src_snap.steps_used == 3
+        assert src_snap.turn_count == 2
+    finally:
+        store.close()

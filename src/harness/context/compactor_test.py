@@ -88,3 +88,30 @@ async def test_tier2_summarizes_when_tier1_still_over_budget() -> None:
     assert "[Compacted History Summary]" in res.history[1]["content"]
     # Last 4 steps (8 messages) + goal (1) + summary (1) = 10 messages
     assert len(res.history) == 10
+
+
+async def test_tier2_preserves_active_turn_user_prompt_across_multi_turn_boundary() -> None:
+    guard = TokenBudgetGuard(compaction_ratio=0.70)
+    compactor = ContextCompactor(budget_guard=guard, keep_recent_steps=2)
+    prefix = [{"role": "system", "content": "Static system"}]
+    history: list[dict[str, Any]] = [
+        {"role": "user", "content": "Turn 1 initial goal"},
+        *_make_step(1, "x" * 180),
+        {"role": "user", "content": "Turn 2 active prompt"},
+        *_make_step(2, "y" * 180),
+        *_make_step(3, "z" * 180),
+        *_make_step(4, "w" * 180),
+    ]
+
+    res = await compactor.compact(
+        static_prefix=prefix,
+        history=history,
+        tool_schemas=None,
+        context_limit=450,
+    )
+    assert res.tier2_applied is True
+    assert res.history[0]["content"] == "Turn 1 initial goal"
+    assert "[Compacted History Summary]" in res.history[1]["content"]
+    assert res.history[2] == {"role": "user", "content": "Turn 2 active prompt"}
+    # Recent 2 steps (steps 3 and 4 -> 4 messages) preserved after Turn 2 prompt
+    assert len(res.history) == 7

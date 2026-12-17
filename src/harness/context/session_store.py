@@ -23,6 +23,9 @@ class SessionSnapshot:
     total_tokens: int
     messages: list[dict[str, Any]]
     completed_tool_call_ids: tuple[str, ...]
+    turn_count: int = 0
+    parent_session_id: str = ""
+    forked_from_step: int = 0
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,9 @@ class SessionStore:
                 total_tokens INTEGER NOT NULL DEFAULT 0,
                 final_message TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT '',
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                parent_session_id TEXT NOT NULL DEFAULT '',
+                forked_from_step INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -92,6 +98,7 @@ class SessionStore:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
                 step_num INTEGER NOT NULL,
+                turn_num INTEGER NOT NULL DEFAULT 1,
                 messages_json TEXT NOT NULL,
                 tool_calls_json TEXT NOT NULL,
                 tool_outputs_json TEXT NOT NULL,
@@ -108,6 +115,10 @@ class SessionStore:
         )
         self._ensure_column("sessions", "final_message", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column("sessions", "error", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("sessions", "turn_count", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("sessions", "parent_session_id", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("sessions", "forked_from_step", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("steps", "turn_num", "INTEGER NOT NULL DEFAULT 1")
         self._ensure_column("steps", "turn_tokens", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("steps", "duration_ms", "REAL NOT NULL DEFAULT 0.0")
         self._conn.commit()
@@ -160,24 +171,28 @@ class SessionStore:
         turn_tokens: int = 0,
         duration_ms: float = 0.0,
         status: str = "in_progress",
+        turn_num: int = 1,
     ) -> None:
         """Atomically persist one completed step and update session totals (idempotent)."""
         if step_num < 1:
             raise ValueError("step_num must be >= 1")
+        if turn_num < 1:
+            raise ValueError("turn_num must be >= 1")
         now = datetime.now(UTC).isoformat()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             cur = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO steps (
-                    session_id, step_num, messages_json, tool_calls_json,
+                    session_id, step_num, turn_num, messages_json, tool_calls_json,
                     tool_outputs_json, prompt_tokens, completion_tokens,
                     turn_tokens, total_tokens, duration_ms, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
                     step_num,
+                    turn_num,
                     json.dumps(messages, default=str),
                     json.dumps(tool_calls, default=str),
                     json.dumps(tool_outputs, default=str),
@@ -194,12 +209,13 @@ class SessionStore:
                     """
                     UPDATE sessions
                     SET steps_used = MAX(steps_used, ?),
+                        turn_count = MAX(turn_count, ?),
                         total_tokens = ?,
                         status = ?,
                         updated_at = ?
                     WHERE session_id = ?
                     """,
-                    (step_num, int(total_tokens), status, now, session_id),
+                    (step_num, turn_num, int(total_tokens), status, now, session_id),
                 )
             self._conn.commit()
         except BaseException:
@@ -267,7 +283,119 @@ class SessionStore:
             total_tokens=int(row["total_tokens"]),
             messages=messages,
             completed_tool_call_ids=tuple(completed_ids),
+            turn_count=int(row["turn_count"]),
+            parent_session_id=str(row["parent_session_id"] or ""),
+            forked_from_step=int(row["forked_from_step"] or 0),
         )
+
+    def fork_session(
+        self,
+        source_session_id: str,
+        *,
+        new_session_id: str | None = None,
+        up_to_step: int | None = None,
+    ) -> str:
+        """Clone an existing session (and its steps up to up_to_step) into a new branch."""
+        if up_to_step is not None and up_to_step < 0:
+            raise ValueError("up_to_step must be >= 0")
+        fork_id = new_session_id or uuid.uuid4().hex[:12]
+        now = datetime.now(UTC).isoformat()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            src = self._conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (source_session_id,),
+            ).fetchone()
+            if src is None:
+                raise KeyError(f"Session not found: {source_session_id}")
+
+            if up_to_step is None:
+                step_rows = self._conn.execute(
+                    "SELECT * FROM steps WHERE session_id = ? ORDER BY step_num ASC",
+                    (source_session_id,),
+                ).fetchall()
+            else:
+                step_rows = self._conn.execute(
+                    """
+                    SELECT * FROM steps
+                    WHERE session_id = ? AND step_num <= ?
+                    ORDER BY step_num ASC
+                    """,
+                    (source_session_id, up_to_step),
+                ).fetchall()
+
+            forked_steps = int(step_rows[-1]["step_num"]) if step_rows else 0
+            forked_turns = int(max((int(r["turn_num"]) for r in step_rows), default=0))
+            forked_tokens = int(step_rows[-1]["total_tokens"]) if step_rows else 0
+
+            self._conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, goal, cwd, status, steps_used, total_tokens,
+                    final_message, error, turn_count, parent_session_id,
+                    forked_from_step, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fork_id,
+                    str(src["goal"]),
+                    str(src["cwd"]),
+                    "idle" if forked_steps > 0 else "in_progress",
+                    forked_steps,
+                    forked_tokens,
+                    str(src["final_message"] or "") if up_to_step is None else "",
+                    "",
+                    forked_turns,
+                    source_session_id,
+                    forked_steps,
+                    now,
+                    now,
+                ),
+            )
+            for srow in step_rows:
+                self._conn.execute(
+                    """
+                    INSERT INTO steps (
+                        session_id, step_num, turn_num, messages_json, tool_calls_json,
+                        tool_outputs_json, prompt_tokens, completion_tokens,
+                        turn_tokens, total_tokens, duration_ms, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fork_id,
+                        int(srow["step_num"]),
+                        int(srow["turn_num"]),
+                        str(srow["messages_json"]),
+                        str(srow["tool_calls_json"]),
+                        str(srow["tool_outputs_json"]),
+                        int(srow["prompt_tokens"]),
+                        int(srow["completion_tokens"]),
+                        int(srow["turn_tokens"]),
+                        int(srow["total_tokens"]),
+                        float(srow["duration_ms"]),
+                        str(srow["created_at"]),
+                    ),
+                )
+            self._conn.commit()
+            return fork_id
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def list_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent sessions ordered by most recently updated."""
+        rows = self._conn.execute(
+            """
+            SELECT session_id, goal, cwd, status, steps_used, turn_count,
+                   total_tokens, parent_session_id, forked_from_step,
+                   created_at, updated_at
+            FROM sessions
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (max(1, limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def load_trajectory(self, session_id: str) -> SessionTrajectory:
         """Load ordered checkpoint steps and session metadata for transcript projection."""
