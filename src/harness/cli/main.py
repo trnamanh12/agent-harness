@@ -13,6 +13,7 @@ from typing import Any, Literal
 from dotenv import find_dotenv, load_dotenv
 
 from harness.cli.kpi import compute_kpi_report, format_kpi_report
+from harness.cli.repl import ReplInputCoordinator, run_repl_loop
 from harness.context.session_context import SessionContextProvider
 from harness.context.session_store import SessionStore
 from harness.context.transcript import (
@@ -119,6 +120,7 @@ async def run_agent_session(
     thinking_level: ThinkingLevelOption | None = None,
     llm_client: LLMClient | None = None,
     resume_session_id: str | None = None,
+    fork: bool = False,
     session_id: str | None = None,
     session_db_path: Path | None = None,
     auto_transcript: bool = True,
@@ -142,16 +144,25 @@ async def run_agent_session(
     db_path = session_db_path or (cwd / ".agent" / "sessions.db")
     store = SessionStore(db_path)
     try:
+        has_new_prompt = bool(goal and goal.strip())
         if resume_session_id:
-            context_provider, snap = SessionContextProvider.resume(
-                store=store,
-                session_id=resume_session_id,
-                system_prompt=loop_config.system_prompt,
-            )
-            effective_goal = goal or snap.goal
+            if fork:
+                context_provider, snap = SessionContextProvider.fork(
+                    store=store,
+                    source_session_id=resume_session_id,
+                    system_prompt=loop_config.system_prompt,
+                    new_session_id=session_id,
+                )
+            else:
+                context_provider, snap = SessionContextProvider.resume(
+                    store=store,
+                    session_id=resume_session_id,
+                    system_prompt=loop_config.system_prompt,
+                )
+            effective_goal = goal if has_new_prompt else snap.goal
             effective_cwd = Path(snap.cwd)
         else:
-            if not goal or not goal.strip():
+            if not has_new_prompt or goal is None:
                 raise ValueError("goal is required unless --resume is provided")
             effective_goal = goal
             effective_cwd = cwd
@@ -184,7 +195,10 @@ async def run_agent_session(
                     config=loop_config,
                     skill_loader=SkillLoader(skills_dir),
                 )
-                outcome = await loop.run(effective_goal, cwd=effective_cwd)
+                if resume_session_id and has_new_prompt:
+                    outcome = await loop.run_turn(effective_goal, cwd=effective_cwd)
+                else:
+                    outcome = await loop.run(effective_goal, cwd=effective_cwd)
                 store.mark_status(
                     context_provider.session_id,
                     str(outcome.get("status", "error")),
@@ -192,6 +206,122 @@ async def run_agent_session(
                     error=str(outcome.get("error") or ""),
                 )
                 return outcome
+        except Exception as exc:
+            store.mark_status(context_provider.session_id, "error", error=str(exc))
+            raise
+        finally:
+            sink.close()
+            if auto_transcript:
+                out_dir = transcript_dir or (effective_cwd / "logs" / "transcripts")
+                md = project_session_transcript(store, context_provider.session_id)
+                write_transcript_artifact(md, out_dir / f"{context_provider.session_id}.md")
+    finally:
+        store.close()
+
+
+async def run_chat_session(
+    *,
+    initial_prompt: str | None = None,
+    cwd: Path,
+    non_interactive: bool = False,
+    max_steps: int = 15,
+    max_tokens: int = 100_000,
+    config_path: Path = Path("harness.config.json"),
+    log_path: Path = Path("logs/run.jsonl"),
+    model: str = "gpt-4o-mini",
+    provider: str = "auto",
+    base_url: str | None = None,
+    thinking_level: ThinkingLevelOption | None = None,
+    llm_client: LLMClient | None = None,
+    resume_session_id: str | None = None,
+    fork: bool = False,
+    session_id: str | None = None,
+    session_db_path: Path | None = None,
+    auto_transcript: bool = True,
+    transcript_dir: Path | None = None,
+    coordinator: ReplInputCoordinator | None = None,
+) -> list[dict[str, Any]]:
+    """Run an interactive multi-turn conversational REPL backed by SessionStore."""
+    cfg = _load_config(config_path)
+    allowlist = tuple(cfg.command_allowlist) if cfg.command_allowlist else DEFAULT_ALLOWLIST
+    policy = SecurityPolicy(non_interactive=non_interactive, command_allowlist=allowlist)
+
+    active_llm = llm_client
+    if active_llm is None:
+        active_llm = build_llm_client(
+            model=model,
+            provider=provider,
+            base_url=base_url,
+            thinking_level=thinking_level,
+        )
+
+    loop_config = LoopConfig(max_steps=max_steps, max_tokens=max_tokens)
+    db_path = session_db_path or (cwd / ".agent" / "sessions.db")
+    store = SessionStore(db_path)
+    active_coordinator = coordinator or ReplInputCoordinator()
+    try:
+        if resume_session_id:
+            if fork:
+                context_provider, snap = SessionContextProvider.fork(
+                    store=store,
+                    source_session_id=resume_session_id,
+                    system_prompt=loop_config.system_prompt,
+                    new_session_id=session_id,
+                )
+            else:
+                context_provider, snap = SessionContextProvider.resume(
+                    store=store,
+                    session_id=resume_session_id,
+                    system_prompt=loop_config.system_prompt,
+                )
+            effective_cwd = Path(snap.cwd)
+        else:
+            effective_cwd = cwd
+            seed_goal = (
+                initial_prompt.strip()
+                if initial_prompt and initial_prompt.strip()
+                else "Interactive chat session"
+            )
+            context_provider = SessionContextProvider.start(
+                store=store,
+                goal=seed_goal,
+                cwd=effective_cwd,
+                system_prompt=loop_config.system_prompt,
+                session_id=session_id,
+            )
+
+        skills_dir = (
+            effective_cwd / "skills" if (effective_cwd / "skills").is_dir() else Path("skills")
+        )
+        sink = JsonlEventSink(log_path)
+        try:
+            async with DynamicToolRegistry(cfg, cwd=effective_cwd) as registry:
+                tiered = TieredEditExecutor(registry)
+                hooked = HookedToolExecutor(
+                    tiered,
+                    policy=policy,
+                    approval_callback=(
+                        None if non_interactive else active_coordinator.approval_callback
+                    ),
+                    runner=ProcessGroupRunner(),
+                )
+                loop = BoundedAgentLoop(
+                    llm=active_llm,
+                    tools=hooked,
+                    sink=sink,
+                    context=context_provider,
+                    config=loop_config,
+                    skill_loader=SkillLoader(skills_dir),
+                )
+                return await run_repl_loop(
+                    loop=loop,
+                    store=store,
+                    context_provider=context_provider,
+                    system_prompt=loop_config.system_prompt,
+                    cwd=effective_cwd,
+                    coordinator=active_coordinator,
+                    initial_prompt=initial_prompt,
+                )
         except Exception as exc:
             store.mark_status(context_provider.session_id, "error", error=str(exc))
             raise
@@ -307,6 +437,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Gemini thinking depth (low, medium, high)",
     )
     run_p.add_argument("--resume", dest="resume_session_id", default=None, help="Resume session ID")
+    run_p.add_argument(
+        "--fork",
+        action="store_true",
+        default=False,
+        help="Fork --resume session into a new branch before continuing",
+    )
     run_p.add_argument("--session-id", default=None, help="Explicit session ID for persistence")
     run_p.add_argument("--session-db", type=Path, default=None, help="SQLite session DB path")
     run_p.add_argument(
@@ -316,6 +452,56 @@ def build_parser() -> argparse.ArgumentParser:
         help="Auto-export Markdown transcript artifact after run (HARNESS_AUTO_TRANSCRIPT)",
     )
     run_p.add_argument(
+        "--transcript-dir",
+        type=Path,
+        default=default_transcript_dir,
+        help="Directory for Markdown transcript artifacts (default: <cwd>/logs/transcripts)",
+    )
+
+    chat_p = sub.add_parser("chat", help="Start interactive multi-turn conversational REPL")
+    chat_p.add_argument("prompt", nargs="?", default=None, help="Optional initial prompt")
+    chat_p.add_argument(
+        "--non-interactive",
+        action="store_true",
+        default=default_non_interactive,
+        help="Disable approval prompts (or set HARNESS_NON_INTERACTIVE=true)",
+    )
+    chat_p.add_argument("--cwd", type=Path, default=Path.cwd(), help="Target workspace directory")
+    chat_p.add_argument("--max-steps", type=int, default=default_steps)
+    chat_p.add_argument("--max-tokens", type=int, default=default_tokens)
+    chat_p.add_argument("--config", type=Path, default=default_config)
+    chat_p.add_argument("--log", type=Path, default=default_log)
+    chat_p.add_argument("--model", default=default_model)
+    chat_p.add_argument(
+        "--provider",
+        choices=["auto", "openai", "gemini"],
+        default=default_provider,
+    )
+    chat_p.add_argument("--base-url", default=None)
+    chat_p.add_argument(
+        "--thinking-level",
+        choices=["low", "medium", "high"],
+        default=default_thinking,
+        help="Gemini thinking depth (low, medium, high)",
+    )
+    chat_p.add_argument(
+        "--resume", dest="resume_session_id", default=None, help="Resume session ID"
+    )
+    chat_p.add_argument(
+        "--fork",
+        action="store_true",
+        default=False,
+        help="Fork --resume session into a new branch before chatting",
+    )
+    chat_p.add_argument("--session-id", default=None, help="Explicit session ID for persistence")
+    chat_p.add_argument("--session-db", type=Path, default=None, help="SQLite session DB path")
+    chat_p.add_argument(
+        "--auto-transcript",
+        action=argparse.BooleanOptionalAction,
+        default=default_auto_transcript,
+        help="Auto-export Markdown transcript artifact after chat (HARNESS_AUTO_TRANSCRIPT)",
+    )
+    chat_p.add_argument(
         "--transcript-dir",
         type=Path,
         default=default_transcript_dir,
@@ -373,6 +559,37 @@ def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = No
     if args.command == "transcript":
         return _handle_transcript_command(args)
 
+    if args.command == "chat":
+        try:
+            outcomes = asyncio.run(
+                run_chat_session(
+                    initial_prompt=args.prompt,
+                    cwd=args.cwd.resolve(),
+                    non_interactive=args.non_interactive,
+                    max_steps=args.max_steps,
+                    max_tokens=args.max_tokens,
+                    config_path=args.config,
+                    log_path=args.log,
+                    model=args.model,
+                    provider=args.provider,
+                    base_url=args.base_url,
+                    thinking_level=args.thinking_level,
+                    llm_client=llm_client,
+                    resume_session_id=args.resume_session_id,
+                    fork=args.fork,
+                    session_id=args.session_id,
+                    session_db_path=args.session_db,
+                    auto_transcript=args.auto_transcript,
+                    transcript_dir=args.transcript_dir,
+                )
+            )
+        except Exception as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if outcomes and outcomes[-1].get("status") == "token_budget_exceeded":
+            return 1
+        return 0
+
     try:
         outcome = asyncio.run(
             run_agent_session(
@@ -389,6 +606,7 @@ def main(argv: Sequence[str] | None = None, *, llm_client: LLMClient | None = No
                 thinking_level=args.thinking_level,
                 llm_client=llm_client,
                 resume_session_id=args.resume_session_id,
+                fork=args.fork,
                 session_id=args.session_id,
                 session_db_path=args.session_db,
                 auto_transcript=args.auto_transcript,
